@@ -429,6 +429,17 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		cfg = &shutdownConfig
 	}
 
+	// vpngw: if this node carries GatewayProfiles, skip Tailscale's
+	// netfilter chains (ts-forward, ts-input, ts-postrouting) and its
+	// table-52 ip rules entirely. They conflict with the reconciler's
+	// nftables vpngw table and policy routing tables 210–250.
+	// We still apply Tailscale's address/peer routes (LocalAddrs, Routes)
+	// so WireGuard connectivity to the control server and peers works.
+	if len(cfg.GatewayProfiles) > 0 {
+		errs = append(errs, r.setGatewayModeLocked(cfg)...)
+		return errors.Join(errs...)
+	}
+
 	if cfg.NetfilterKind != r.netfilterKind {
 		if err := r.setNetfilterModeLocked(netfilterOff); err != nil {
 			err = fmt.Errorf("could not disable existing netfilter: %w", err)
@@ -1748,4 +1759,73 @@ func (r *linuxRouter) SetGatewayReconciler(rec *vpngw.RouteReconciler) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.gwReconciler = rec
+}
+
+// setGatewayModeLocked handles router.Set() for nodes carrying GatewayProfiles.
+//
+// Applies only what a gateway node needs:
+//   1. LocalAddrs      — the node's WireGuard tunnel address (100.x.x.x)
+//   2. Routes          — peer routes so WireGuard can reach the control server
+//      and the exit node peer
+//   3. gwReconciler    — applies the LAN source-based policy routing rules
+//      and nftables SNAT for client subnets
+//
+// Explicitly skips:
+//   - Tailscale's ts-forward / ts-input / ts-postrouting nftables chains
+//   - Tailscale's table-52 ip rules (added by addIPRules / justAddIPRules)
+//   - Tailscale's SNAT subnet route rules (addSNATRule)
+//   - Connmark / rp_filter workarounds
+//
+// The reconciler owns all SNAT and policy routing for client traffic.
+func (r *linuxRouter) setGatewayModeLocked(cfg *router.Config) []error {
+	var errs []error
+
+	// 1. Apply WireGuard tunnel addresses (100.x.x.x — Tailscale identity).
+	newAddrs, err := cidrDiff("addr", r.addrs, cfg.LocalAddrs, r.addAddress, r.delAddress, r.logf)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	r.addrs = newAddrs
+
+	// 2. Apply peer routes (routes through tailscale0 to reach WireGuard peers).
+	//    This covers the exit node peer route and the control server route.
+	//    Do NOT install 0.0.0.0/0 here — that belongs to the reconciler.
+	filteredRoutes := make([]netip.Prefix, 0, len(cfg.Routes))
+	for _, r := range cfg.Routes {
+		// Skip default routes — reconciler handles them via policy tables.
+		if r.Bits() == 0 {
+			continue
+		}
+		filteredRoutes = append(filteredRoutes, r)
+	}
+	newRoutes, err := cidrDiff("route", r.routes, filteredRoutes, r.addRoute, r.delRoute, r.logf)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	r.routes = newRoutes
+
+	// 3. Apply gateway profiles via the reconciler.
+	if r.gwReconciler != nil {
+		rs := &vpngw.RouteSet{
+			Profiles: cfg.GatewayProfiles,
+			Version:  cfg.GatewayPolicyVersion,
+		}
+		if err := r.gwReconciler.Apply(rs); err != nil {
+			errs = append(errs, fmt.Errorf("vpngw: reconciler: %w", err))
+		}
+	} else {
+		r.logf("vpngw: GatewayProfiles present but reconciler not yet injected — skipping")
+	}
+
+	return errs
+}
+
+// SetGatewayReconciler injects the RouteReconciler.
+// Called by LocalBackend after the node registers and its stable ID is known.
+// Implements router.GatewayConfigurator.
+func (r *linuxRouter) SetGatewayReconciler(rec *vpngw.RouteReconciler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gwReconciler = rec
+	r.logf("vpngw: RouteReconciler injected")
 }

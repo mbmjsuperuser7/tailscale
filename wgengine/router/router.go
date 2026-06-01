@@ -170,3 +170,12 @@ func (c *Config) Clone() *Config {
 	c2.SubnetRoutes = slices.Clone(c.SubnetRoutes)
 	return &c2
 }
+
+// GatewayConfigurator is implemented by routers that support vpngw
+// policy-driven gateway routing. LocalBackend uses a type assertion
+// to inject the reconciler after the node ID becomes known.
+type GatewayConfigurator interface {
+	// SetGatewayReconciler injects the RouteReconciler.
+	// Called once, after the node registers and receives its stable ID.
+	SetGatewayReconciler(rec *vpngw.RouteReconciler)
+}

@@ -296,6 +296,11 @@ type LocalBackend struct {
 	// to prevent state changes while invoking callbacks.
 	extHost *ExtensionHost
 
+	// gwReconciler is the vpngw RouteReconciler for nodes tagged tag:gateway.
+	// Nil on all other nodes. Created lazily on first setNetMapLocked call
+	// that carries a non-empty CapGatewayPolicy.
+	gwReconciler *vpngw.RouteReconciler
+
 	peerAPIPorts syncs.AtomicValue[map[netip.Addr]int] // can be read without b.mu held; TODO(nickkhyl): remove or move to nodeBackend?
 
 	// The mutex protects the following elements.
@@ -1021,9 +1026,15 @@ func (b *LocalBackend) setStateLocked(state ipn.State) {
 	if b.state == state {
 		return
 	}
+	prevState := b.state
 	b.state = state
 	for _, f := range b.extHost.Hooks().BackendStateChange {
 		f(state)
+	}
+	// vpngw: when transitioning away from Running (control disconnect),
+	// apply the gateway FailMode policy.
+	if prevState == ipn.Running && state != ipn.Running {
+		go b.vpngwOnDisconnect()
 	}
 }
 
@@ -6988,6 +6999,31 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 	if ns, ok := b.sys.Netstack.GetOK(); ok {
 		ns.UpdateNetstackIPs(nm)
 	}
+
+	// vpngw: lazily create and inject RouteReconciler on first netmap
+	// that carries a non-empty CapGatewayPolicy.
+	if nm != nil && nm.SelfNode.Valid() && b.gwReconciler == nil {
+		if _, ok := nm.SelfNode.CapMap().GetOk(tailcfg.NodeCapability(vpngw.CapGatewayPolicy)); ok {
+			nodeID := string(nm.SelfNode.StableID())
+			rec := vpngw.NewRouteReconciler(
+				nodeID,
+				"tailscale0",
+				vpngw.NewNetlinkKernel(),
+				nil, // NFTWriter — real impl injected by SetGatewayReconciler
+				b,   // LocalBackend implements vpngw.DriftNotifier
+			)
+			b.gwReconciler = rec
+			// Inject into router if it supports GatewayConfigurator.
+			if e, ok := b.sys.Engine.GetOK(); ok {
+				if gc, ok := e.(interface {
+					SetGatewayReconciler(*vpngw.RouteReconciler)
+				}); ok {
+					gc.SetGatewayReconciler(rec)
+				}
+			}
+			b.logf("vpngw: gateway reconciler initialised for node %s", nodeID)
+		}
+	}
 	var login string
 	if nm != nil {
 		login = cmp.Or(profileFromView(nm.UserProfiles[nm.User()]).LoginName, "<missing-profile>")
@@ -8751,5 +8787,57 @@ func (b *LocalBackend) stateEncrypted() opt.Bool {
 	default:
 		_, ok := b.store.(ipn.EncryptedStateStore)
 		return opt.NewBool(ok)
+	}
+}
+
+// ── vpngw.DriftNotifier implementation ───────────────────────────────────────
+// LocalBackend implements vpngw.DriftNotifier so the RouteReconciler can
+// report ACKs and drift events back to the control server via the existing
+// control client lite-update mechanism.
+
+// SendACK sends a route-applied ACK to the control server.
+// Implements vpngw.DriftNotifier.
+func (b *LocalBackend) SendACK(ack vpngw.AgentACK) {
+	b.logf("vpngw: ACK version=%d hash=%x transport=%v applied=%s",
+		ack.Version, ack.RouteHash[:4], ack.Transport, ack.AppliedAt.Format("15:04:05"))
+	// TODO(vpngw): wire into control client MapRequest OmitPeers:true
+	// once the control client exposes a SendLiteUpdate method.
+}
+
+// NotifyDrift reports a self-corrected routing table drift event.
+// Implements vpngw.DriftNotifier.
+func (b *LocalBackend) NotifyDrift(event vpngw.DriftEvent) {
+	b.logf("vpngw: drift corrected node=%s missing=%v extra=%v corrected_in=%s",
+		event.NodeID, event.MissingRules, event.ExtraRules,
+		event.CorrectedAt.Sub(event.DetectedAt))
+}
+
+// vpngwOnDisconnect is called when the control server connection is lost.
+// It applies the gateway FailMode: FailOpen keeps routes, FailClosed tears down.
+func (b *LocalBackend) vpngwOnDisconnect() {
+	if b.gwReconciler == nil {
+		return
+	}
+	b.mu.Lock()
+	nm := b.currentNode().NetMap()
+	b.mu.Unlock()
+
+	if nm == nil || !nm.SelfNode.Valid() {
+		return
+	}
+
+	capSlice, ok := nm.SelfNode.CapMap().GetOk(tailcfg.NodeCapability(vpngw.CapGatewayPolicy))
+	if !ok || capSlice.Len() == 0 {
+		return
+	}
+	var gwCap vpngw.GatewayPolicyCap
+	if err := json.Unmarshal([]byte(capSlice.At(0)), &gwCap); err != nil {
+		return
+	}
+	if gwCap.FailMode == "closed" {
+		b.logf("vpngw: control server disconnected — FailClosed: tearing down gateway routes")
+		b.gwReconciler.Apply(&vpngw.RouteSet{})
+	} else {
+		b.logf("vpngw: control server disconnected — FailOpen: keeping gateway routes")
 	}
 }
