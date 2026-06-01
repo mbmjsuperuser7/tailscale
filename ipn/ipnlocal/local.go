@@ -6307,17 +6307,17 @@ func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView
 	}
 
 	// vpngw: populate gateway profiles from CapMap for tag:gateway nodes.
-	// If the control server has pushed a GatewayPolicyCap for this node,
-	// extract it and attach to the router config. The linuxRouter.Set()
-	// method will hand it to the RouteReconciler.
-	if nm != nil {
-		if capRaw, ok := nm.SelfNode.CapMap()[vpngw.CapGatewayPolicy]; ok && len(capRaw) > 0 {
-			var cap vpngw.GatewayPolicyCap
-			if err := json.Unmarshal([]byte(capRaw[0]), &cap); err == nil {
-				rs.GatewayProfiles = cap.Profiles
-				rs.GatewayPolicyVersion = cap.Version
+	// Headscale emits CapGatewayPolicy in MapResponse.Node.CapMap for nodes
+	// tagged tag:gateway. Extract it and populate router.Config.GatewayProfiles
+	// so linuxRouter.Set() hands it to the RouteReconciler.
+	if nm != nil && nm.SelfNode.Valid() {
+		if capSlice, ok := nm.SelfNode.CapMap().GetOk(tailcfg.NodeCapability(vpngw.CapGatewayPolicy)); ok && capSlice.Len() > 0 {
+			var gwCap vpngw.GatewayPolicyCap
+			if err := json.Unmarshal([]byte(capSlice.At(0)), &gwCap); err == nil {
+				rs.GatewayProfiles = gwCap.Profiles
+				rs.GatewayPolicyVersion = gwCap.Version
 			} else {
-				b.logf("vpngw: failed to parse GatewayPolicyCap: %v", err)
+				b.logf("vpngw: parse GatewayPolicyCap: %v", err)
 			}
 		}
 	}
