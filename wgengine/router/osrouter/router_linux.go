@@ -34,6 +34,7 @@ import (
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/linuxfw"
 	"tailscale.com/version/distro"
+	"tailscale.com/vpngw"
 	"tailscale.com/wgengine/router"
 )
 
@@ -92,6 +93,12 @@ type linuxRouter struct {
 	cgnatMode         linuxfw.CGNATMode
 	magicsockPortV4   uint16
 	magicsockPortV6   uint16
+
+	// vpngw: policy-driven gateway routing reconciler.
+	// Non-nil only on nodes tagged tag:gateway.
+	// Owns all routing tables in range 210–250.
+	// The reconciler's watchLoop replaces onIPRuleDeleted for gateway tables.
+	gwReconciler *vpngw.RouteReconciler
 }
 
 func newUserspaceRouter(logf logger.Logf, tunDev tun.Device, netMon *netmon.Monitor, health *health.Tracker, bus *eventbus.Bus) (router.Router, error) {
@@ -1733,4 +1740,12 @@ func nlAddrOfPrefix(p netip.Prefix) *netlink.Addr {
 	return &netlink.Addr{
 		IPNet: netipx.PrefixIPNet(p),
 	}
+}
+
+// SetGatewayReconciler injects the RouteReconciler after construction.
+// Called by LocalBackend after it has a nodeID and notifier available.
+func (r *linuxRouter) SetGatewayReconciler(rec *vpngw.RouteReconciler) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gwReconciler = rec
 }

@@ -21,6 +21,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/preftype"
 	"tailscale.com/util/eventbus"
+	"tailscale.com/vpngw"
 )
 
 // Router is responsible for managing the system network stack.
@@ -137,6 +138,15 @@ type Config struct {
 	NetfilterMode       preftype.NetfilterMode // how much to manage netfilter rules
 	NetfilterKind       string                 // what kind of netfilter to use ("nftables", "iptables", or "" to auto-detect)
 	RemoveCGNATDropRule bool                   // whether to remove the firewall rule to drop non-Tailscale inbound traffic from CGNAT IPs
+
+	// GatewayProfiles is populated by LocalBackend for nodes tagged tag:gateway.
+	// Non-nil means the vpngw RouteReconciler should own routing tables 210–250
+	// for these source subnets. The reconciler applies source-based policy
+	// routing so LAN clients use the WireGuard tunnel without having
+	// any VPN agent installed.
+	// Nil on all non-gateway nodes — zero overhead for everyone else.
+	GatewayProfiles      []vpngw.GatewayProfile
+	GatewayPolicyVersion uint64
 }
 
 func (a *Config) Equal(b *Config) bool {

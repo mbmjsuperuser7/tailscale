@@ -104,6 +104,7 @@ import (
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/magicsock"
+	"tailscale.com/vpngw"
 	"tailscale.com/wgengine/router"
 	"tailscale.com/wgengine/wgcfg"
 	"tailscale.com/wgengine/wgcfg/nmcfg"
@@ -6303,6 +6304,22 @@ func (b *LocalBackend) routerConfigLocked(cfg *wgcfg.Config, prefs ipn.PrefsView
 	// Get any extra Routes an extension may want installed.
 	if extensionRoutesFx, ok := b.extHost.hooks.ExtraRouterConfigRoutes.GetOk(); ok {
 		rs.Routes = extensionRoutesFx().AppendTo(rs.Routes)
+	}
+
+	// vpngw: populate gateway profiles from CapMap for tag:gateway nodes.
+	// If the control server has pushed a GatewayPolicyCap for this node,
+	// extract it and attach to the router config. The linuxRouter.Set()
+	// method will hand it to the RouteReconciler.
+	if nm != nil {
+		if capRaw, ok := nm.SelfNode.CapMap()[vpngw.CapGatewayPolicy]; ok && len(capRaw) > 0 {
+			var cap vpngw.GatewayPolicyCap
+			if err := json.Unmarshal([]byte(capRaw[0]), &cap); err == nil {
+				rs.GatewayProfiles = cap.Profiles
+				rs.GatewayPolicyVersion = cap.Version
+			} else {
+				b.logf("vpngw: failed to parse GatewayPolicyCap: %v", err)
+			}
+		}
 	}
 
 	return rs
