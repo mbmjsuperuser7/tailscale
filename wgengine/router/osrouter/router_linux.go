@@ -1820,12 +1820,3 @@ func (r *linuxRouter) setGatewayModeLocked(cfg *router.Config) []error {
 	return errs
 }
 
-// SetGatewayReconciler injects the RouteReconciler.
-// Called by LocalBackend after the node registers and its stable ID is known.
-// Implements router.GatewayConfigurator.
-func (r *linuxRouter) SetGatewayReconciler(rec *vpngw.RouteReconciler) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.gwReconciler = rec
-	r.logf("vpngw: RouteReconciler injected")
-}

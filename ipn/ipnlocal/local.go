@@ -7009,8 +7009,7 @@ func (b *LocalBackend) setNetMapLocked(nm *netmap.NetworkMap) {
 				nodeID,
 				"tailscale0",
 				vpngw.NewNetlinkKernel(),
-				nil, // NFTWriter — real impl injected by SetGatewayReconciler
-				b,   // LocalBackend implements vpngw.DriftNotifier
+				b, // LocalBackend implements vpngw.DriftNotifier
 			)
 			b.gwReconciler = rec
 			// Inject into router if it supports GatewayConfigurator.
@@ -8834,7 +8833,7 @@ func (b *LocalBackend) vpngwOnDisconnect() {
 	if err := json.Unmarshal([]byte(capSlice.At(0)), &gwCap); err != nil {
 		return
 	}
-	if gwCap.FailMode == "closed" {
+	if gwCap.FailMode == vpngw.FailClosed {
 		b.logf("vpngw: control server disconnected — FailClosed: tearing down gateway routes")
 		b.gwReconciler.Apply(&vpngw.RouteSet{})
 	} else {
