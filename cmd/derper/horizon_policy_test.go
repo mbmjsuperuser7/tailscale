@@ -199,13 +199,19 @@ func TestRefreshCacheAndOutage(t *testing.T) {
 
 func TestCanonicalMatchesAuthority(t *testing.T) {
 	// The authority computes the etag over Python's json.dumps(..., separators=(',',':')).
+	// The revision is not part of it: an unchanged rule under a new revision keeps its etag.
+	r1 := horizonSnapshot{Revision: 1, Nodes: []hzNode{{"ab", "tenant"}}}
+	r2 := horizonSnapshot{Revision: 2, Nodes: []hzNode{{"ab", "tenant"}}}
+	if string(canonicalSnapshot(&r1)) != string(canonicalSnapshot(&r2)) {
+		t.Error("revision changed the canonical form")
+	}
 	s := horizonSnapshot{Revision: 3, Nodes: []hzNode{{"ab", "tenant"}}, Links: [][2]string{{"ab", "cd"}}}
-	want := `{"revision":3,"nodes":[{"key":"ab","kind":"tenant"}],"links":[["ab","cd"]]}`
+	want := `{"nodes":[{"key":"ab","kind":"tenant"}],"links":[["ab","cd"]]}`
 	if got := string(canonicalSnapshot(&s)); got != want {
 		t.Errorf("canonical form\n got %s\nwant %s", got, want)
 	}
 	empty := horizonSnapshot{Revision: 1}
-	if got := string(canonicalSnapshot(&empty)); got != `{"revision":1,"nodes":[],"links":[]}` {
+	if got := string(canonicalSnapshot(&empty)); got != `{"nodes":[],"links":[]}` {
 		t.Errorf("empty canonical form %s", got)
 	}
 }

@@ -259,17 +259,17 @@ func (r *horizonRelayRule) refresh(ctx context.Context) error {
 	return nil
 }
 
-// canonicalSnapshot is the byte form the etag is computed over (same on both sides):
-// compact JSON of {"revision":..,"nodes":[..],"links":[..]} with the authority's ordering.
+// canonicalSnapshot is the byte form the etag is computed over (same on both sides): compact JSON of
+// {"nodes":[..],"links":[..]} with the authority's ordering. The revision is not part of it: Horizon republishes
+// its policy every few seconds with a new revision even when nothing changed (2026-12-10).
 func canonicalSnapshot(s *horizonSnapshot) []byte {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
 	enc.Encode(struct {
-		Revision int64       `json:"revision"`
-		Nodes    []hzNode    `json:"nodes"`
-		Links    [][2]string `json:"links"`
-	}{s.Revision, nonNilNodes(s.Nodes), nonNilLinks(s.Links)})
+		Nodes []hzNode    `json:"nodes"`
+		Links [][2]string `json:"links"`
+	}{nonNilNodes(s.Nodes), nonNilLinks(s.Links)})
 	return bytes.TrimRight(b.Bytes(), "\n")
 }
 
