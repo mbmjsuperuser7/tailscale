@@ -184,7 +184,7 @@ func main() {
 
 	if *runSTUN {
 		ss := stunserver.New(ctx)
-		go ss.ListenAndServe(net.JoinHostPort(listenHost, fmt.Sprint(*stunPort)))
+		go ss.ListenAndServe(horizonSTUNListenAddr(listenHost, *stunPort)) // Horizon: may differ when behind the load balancer
 	}
 
 	cfg := loadConfig()
@@ -441,7 +441,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		err = httpsrv.Serve(ln)
+		err = httpsrv.Serve(horizonWrapListener(ln))
 	}
 	if err != nil && err != http.ErrServerClosed {
 		log.Fatalf("derper: %v", err)
@@ -500,7 +500,7 @@ func rateLimitedListenAndServeTLS(srv *http.Server, lc *net.ListenConfig) error 
 	if err != nil {
 		return err
 	}
-	rln := newRateLimitedListener(ln, rate.Limit(*acceptConnLimit), *acceptConnBurst)
+	rln := newRateLimitedListener(horizonWrapListener(ln), rate.Limit(*acceptConnLimit), *acceptConnBurst) // Horizon: PROXY protocol from the load balancer
 	expvar.Publish("tls_listener", rln.ExpVar())
 	defer rln.Close()
 	return srv.ServeTLS(rln, "", "")
