@@ -22,13 +22,13 @@ type fakeAuthority struct {
 	mu     sync.Mutex
 	status atomic.Int32
 	lose   atomic.Bool // record the batch but lose the answer
-	seen   map[int64]map[string]int64
+	seen   map[string]map[string]int64
 	posts  int
 	srv    *httptest.Server
 }
 
 func newFakeAuthority(t *testing.T) *fakeAuthority {
-	f := &fakeAuthority{seen: map[int64]map[string]int64{}}
+	f := &fakeAuthority{seen: map[string]map[string]int64{}}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer relay-secret" {
 			http.Error(w, "forbidden", 403)
@@ -36,6 +36,7 @@ func newFakeAuthority(t *testing.T) *fakeAuthority {
 		}
 		var b struct {
 			Schema string           `json:"schema"`
+			ID     string           `json:"id"`
 			Seq    int64            `json:"seq"`
 			Usage  map[string]int64 `json:"usage"`
 		}
@@ -51,9 +52,13 @@ func newFakeAuthority(t *testing.T) *fakeAuthority {
 			http.Error(w, "schema", 400)
 			return
 		}
-		_, dup := f.seen[b.Seq]
+		if len(b.ID) != 32 {
+			http.Error(w, "id", 400)
+			return
+		}
+		_, dup := f.seen[b.ID]
 		if !dup {
-			f.seen[b.Seq] = b.Usage
+			f.seen[b.ID] = b.Usage
 		}
 		if f.lose.Load() {
 			hj, _ := w.(http.Hijacker)
@@ -61,7 +66,7 @@ func newFakeAuthority(t *testing.T) *fakeAuthority {
 			c.Close()
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"recorded": !dup, "duplicate": dup, "seq": b.Seq})
+		json.NewEncoder(w).Encode(map[string]any{"recorded": !dup, "duplicate": dup, "id": b.ID, "seq": b.Seq})
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -158,7 +163,7 @@ func TestUsageSurvivesOutageAndRestartWithoutDoubleCounting(t *testing.T) {
 
 func TestUsageRejectsWrongConfirmation(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"recorded":true,"seq":99}`))
+		w.Write([]byte(`{"recorded":true,"id":"00000000000000000000000000000000","seq":1}`))
 	}))
 	defer srv.Close()
 	f := &fakeAuthority{srv: srv}

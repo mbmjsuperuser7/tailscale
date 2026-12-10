@@ -8,13 +8,16 @@ package main
 // The relay never decides from these counts: when a workspace reaches its allowance the authority removes its links
 // from the relay rule, and the rule turns the tap off.
 //
-// Nothing counted is lost: counts move into a pending batch on disk; a batch is sent with a sequence number and
-// stays on disk, unchanged, until the authority confirms it, so a resend can never be counted twice. While a batch is
+// Nothing counted is lost: counts move into a pending batch on disk; a batch is sent with a random batch id (and a
+// sequence number for the record) and stays on disk, unchanged, until the authority confirms it; the authority records
+// a batch id once, so a resend can never be counted twice, even if the relay lost its state and starts over. While a batch is
 // unconfirmed new counts keep collecting in the next one. Only role hdr counts; control traffic is never charged.
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -35,7 +38,7 @@ import (
 )
 
 var (
-	horizonUsageURL   = flag.String("horizon-usage-url", "", "Horizon: HDR authority usage URL (https .../v1/usage); role hdr only")
+	horizonUsageURL   = flag.String("horizon-usage-url", "", "Horizon: HDR authority accounting URL (https .../v1/accounting); role hdr only")
 	horizonUsageState = flag.String("horizon-usage-state", "", "Horizon: file keeping unconfirmed usage batches across restarts")
 	horizonUsageEvery = flag.Duration("horizon-usage-interval", 10*time.Second, "Horizon: how often usage is reported")
 )
@@ -74,6 +77,7 @@ func usageKeyHex(k key.NodePublic) string {
 }
 
 type usageBatch struct {
+	ID    string           `json:"id,omitempty"` // random, set when the batch is closed; the authority records it once
 	Seq   int64            `json:"seq"`
 	Since int64            `json:"since"`
 	Until int64            `json:"until"`
@@ -162,9 +166,13 @@ func (h *horizonUsage) collect() error {
 	}
 	h.counters.drain(h.st.Pending.Usage)
 	if h.st.InFlight == nil && len(h.st.Pending.Usage) > 0 {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return fmt.Errorf("batch id: %w", err)
+		}
 		h.st.LastSeq++
 		b := h.st.Pending
-		b.Seq, b.Until = h.st.LastSeq, now
+		b.ID, b.Seq, b.Until = hex.EncodeToString(id[:]), h.st.LastSeq, now
 		h.st.InFlight = &b
 		h.st.Pending = usageBatch{Since: now, Usage: map[string]int64{}}
 	}
@@ -203,16 +211,16 @@ func (h *horizonUsage) send(ctx context.Context) error {
 		return fmt.Errorf("usage batch %d: authority answered %d: %s", b.Seq, resp.StatusCode, strings.TrimSpace(string(reply)))
 	}
 	var ok struct {
-		Recorded  bool  `json:"recorded"`
-		Duplicate bool  `json:"duplicate"`
-		Seq       int64 `json:"seq"`
+		Recorded  bool   `json:"recorded"`
+		Duplicate bool   `json:"duplicate"`
+		ID        string `json:"id"`
 	}
-	if err := json.Unmarshal(reply, &ok); err != nil || ok.Seq != b.Seq || !(ok.Recorded || ok.Duplicate) {
+	if err := json.Unmarshal(reply, &ok); err != nil || ok.ID != b.ID || !(ok.Recorded || ok.Duplicate) {
 		return fmt.Errorf("usage batch %d: unexpected confirmation %q", b.Seq, strings.TrimSpace(string(reply)))
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.st.InFlight != nil && h.st.InFlight.Seq == b.Seq {
+	if h.st.InFlight != nil && h.st.InFlight.ID == b.ID {
 		h.st.InFlight = nil
 	}
 	return h.save()
