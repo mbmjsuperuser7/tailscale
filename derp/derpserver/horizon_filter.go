@@ -38,3 +38,27 @@ func (s *Server) relayRefused(src, dst key.NodePublic, contents []byte) bool {
 	}
 	return !(*f)(src, dst, disco.LooksLikeDiscoWrapper(contents))
 }
+
+// PacketAccounter is told about every relayed packet the filter allowed and the relay is about to deliver:
+// the sending device and the packet's size (encrypted WireGuard bytes). Horizon uses it only to count (2026-12-10,
+// Vikas: the relay helps with accounting; the tap is turned off through the relay rule, never by the counter).
+// It must be fast and must not block. Path-finding (disco) messages are not counted.
+type PacketAccounter func(src, dst key.NodePublic, n int)
+
+// SetPacketAccounter installs a; nil removes it.
+func (s *Server) SetPacketAccounter(a PacketAccounter) {
+	if a == nil {
+		s.packetAccounter.Store(nil)
+		return
+	}
+	s.packetAccounter.Store(&a)
+}
+
+// horizonAccount reports a packet the relay is delivering to the installed accounter.
+func (s *Server) horizonAccount(src, dst key.NodePublic, contents []byte) {
+	a := s.packetAccounter.Load()
+	if a == nil || disco.LooksLikeDiscoWrapper(contents) {
+		return
+	}
+	(*a)(src, dst, len(contents))
+}

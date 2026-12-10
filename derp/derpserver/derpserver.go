@@ -133,7 +133,8 @@ type Server struct {
 	// before failing when writing to a client.
 	WriteTimeout time.Duration
 
-	packetFilter atomic.Pointer[PacketFilter] // Horizon: per-packet relay rule (nil: relay all)
+	packetFilter    atomic.Pointer[PacketFilter]    // Horizon: per-packet relay rule (nil: relay all)
+	packetAccounter atomic.Pointer[PacketAccounter] // Horizon: counts delivered packets (nil: no accounting)
 
 	privateKey  key.NodePrivate
 	publicKey   key.NodePublic
@@ -1494,6 +1495,7 @@ func (c *sclient) handleFrameSendPacket(_ derp.FrameType, fl uint32) error {
 		defer s.putPacketBuf(buf)
 		if fwd != nil {
 			s.packetsForwardedOut.Add(1)
+			s.horizonAccount(c.key, dstKey, contents) // Horizon: counted when handed on, like a local delivery
 			err := fwd.ForwardPacket(c.key, dstKey, derp.LoanBytes(contents))
 			if c.debug {
 				c.debugLogf("SendPacket for %s, forwarding via %s: %v", dstKey.ShortString(), fwd, err)
@@ -1520,6 +1522,7 @@ func (c *sclient) handleFrameSendPacket(_ derp.FrameType, fl uint32) error {
 		c.debugLogf("SendPacket for %s, sending directly", dstKey.ShortString())
 	}
 
+	s.horizonAccount(c.key, dstKey, contents) // Horizon: counted only when there is a device to deliver to
 	p := pkt{
 		bs:         contents,
 		buf:        buf,

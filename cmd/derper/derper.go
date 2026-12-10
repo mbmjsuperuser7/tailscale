@@ -197,6 +197,7 @@ func main() {
 	s.SetVerifyClientURL(*verifyClientURL)
 	s.SetVerifyClientURLFailOpen(*verifyFailOpen)
 	setupHorizonRelayRule(ctx, s) // Horizon (PRVIS): per-packet relay rule from memory
+	setupHorizonUsage(ctx, s)     // Horizon: HDR usage accounting (role hdr)
 	if *disallowAppNames != "" {
 		s.SetDisallowedAppNames(strings.Split(*disallowAppNames, ","))
 	}
