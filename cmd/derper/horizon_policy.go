@@ -3,17 +3,21 @@
 
 package main
 
-// Horizon's relay rule, applied per packet from memory:
+// Horizon's relay rule, applied per packet from memory. One build, two roles (-horizon-relay-role):
 //
-//   - both devices must be in the snapshot the HDR authority publishes (known, entitlement current);
-//   - traffic to or from Horizon's own endpoint ("platform") is always carried;
-//   - device-to-device traffic needs a link between the two devices, and links exist only between
-//     devices of one workspace that has HDR.
+//   - "hdr" (Horizon Data-relay, an on-demand layer for subscribers): device-to-device data only
+//     between two devices in the snapshot the HDR authority publishes, with a link between them;
+//     links exist only between devices of one workspace that has HDR. Traffic to or from Horizon's
+//     own endpoint is not carried (it has its own relay). Disco messages pass for everyone.
+//   - "control" (Horizon control relay, the always-on TLS tunnel of HCC and Oziroh to Horizon): only
+//     traffic to or from Horizon's own endpoint ("platform" in the snapshot), disco included.
+//     Device-to-device traffic is refused.
+//
+// Decided 2026-12-10 (spec Part A increment (6)): HDR is never in the path of control traffic.
 //
 // The snapshot is fetched from the authority every few seconds and kept in memory and on disk.
 // If the authority cannot be reached the last snapshot stays in force (devices keep working);
-// a device the relay has never seen in a snapshot is refused. Path-discovery (disco) packets are
-// never refused (see derpserver.SetPacketFilter), so direct paths can always be set up.
+// a device the relay has never seen in a snapshot is refused, and with no snapshot nothing is relayed.
 
 import (
 	"bytes"
@@ -44,6 +48,7 @@ var (
 	horizonTokenFile   = flag.String("horizon-token-file", "", "Horizon: file holding this relay's authority credential")
 	horizonPolicyCache = flag.String("horizon-policy-cache", "", "Horizon: file keeping the last snapshot, loaded at start")
 	horizonPolicyEvery = flag.Duration("horizon-policy-interval", 5*time.Second, "Horizon: how often the snapshot is refreshed")
+	horizonRelayRole   = flag.String("horizon-relay-role", "", "Horizon: \"hdr\" (data relay for HDR subscribers) or \"control\" (Horizon control relay); required with -horizon-policy-url")
 )
 
 const horizonSnapshotSchema = "horizon.hdr.snapshot.v1"
@@ -73,20 +78,31 @@ type horizonPolicy struct {
 	links    map[pairKey]struct{}    // both orders stored
 }
 
-func (p *horizonPolicy) allow(src, dst key.NodePublic) bool {
-	srcPlatform, ok := p.known[src]
-	if !ok {
-		return false
+const (
+	roleHDR     = "hdr"
+	roleControl = "control"
+)
+
+func (p *horizonPolicy) allow(role string, src, dst key.NodePublic, disco bool) bool {
+	srcPlatform, srcKnown := p.known[src]
+	dstPlatform, dstKnown := p.known[dst]
+	switch role {
+	case roleControl:
+		// Only Horizon's own endpoint and the devices talking to it. Who may connect at all is
+		// decided at admission (Headscale /verify, fail-closed); which devices may reach Horizon is
+		// decided by Horizon's access rules.
+		return (srcKnown && srcPlatform) || (dstKnown && dstPlatform)
+	case roleHDR:
+		if disco {
+			return true // path finding, no data: every device may use it to open direct tunnels
+		}
+		if !srcKnown || !dstKnown || srcPlatform || dstPlatform {
+			return false
+		}
+		_, ok := p.links[pairKey{src, dst}]
+		return ok
 	}
-	dstPlatform, ok := p.known[dst]
-	if !ok {
-		return false
-	}
-	if srcPlatform || dstPlatform {
-		return true
-	}
-	_, ok = p.links[pairKey{src, dst}]
-	return ok
+	return false
 }
 
 func parseNodeKey(s string) (key.NodePublic, error) {
@@ -138,6 +154,7 @@ func buildHorizonPolicy(snap *horizonSnapshot) (*horizonPolicy, error) {
 
 // horizonRelayRule holds the current policy and keeps it fresh.
 type horizonRelayRule struct {
+	role                      string // roleHDR or roleControl
 	url, tokenFile, cacheFile string
 	client                    *http.Client
 	cur                       atomic.Pointer[horizonPolicy]
@@ -145,9 +162,9 @@ type horizonRelayRule struct {
 }
 
 // Allow is the derpserver.PacketFilter. With no snapshot ever loaded nothing is known, so nothing is relayed.
-func (r *horizonRelayRule) Allow(src, dst key.NodePublic) bool {
+func (r *horizonRelayRule) Allow(src, dst key.NodePublic, disco bool) bool {
 	p := r.cur.Load()
-	return p != nil && p.allow(src, dst)
+	return p != nil && p.allow(r.role, src, dst, disco)
 }
 
 func (r *horizonRelayRule) loadCache() {
@@ -322,12 +339,16 @@ func setupHorizonRelayRule(ctx context.Context, s *derpserver.Server) {
 	if *horizonTokenFile == "" {
 		log.Fatalf("horizon: -horizon-token-file is required with -horizon-policy-url")
 	}
+	if *horizonRelayRole != roleHDR && *horizonRelayRole != roleControl {
+		log.Fatalf("horizon: -horizon-relay-role must be %q or %q", roleHDR, roleControl)
+	}
 	if *horizonPolicyEvery < time.Second {
 		log.Fatalf("horizon: -horizon-policy-interval must be at least 1s")
 	}
-	r := &horizonRelayRule{url: u.String(), tokenFile: *horizonTokenFile, cacheFile: *horizonPolicyCache,
+	r := &horizonRelayRule{role: *horizonRelayRole, url: u.String(), tokenFile: *horizonTokenFile, cacheFile: *horizonPolicyCache,
 		client: &http.Client{Timeout: 15 * time.Second}}
 	r.loadCache()
 	s.SetPacketFilter(r.Allow)
+	log.Printf("horizon: relay role %s", r.role)
 	go r.run(ctx, *horizonPolicyEvery)
 }

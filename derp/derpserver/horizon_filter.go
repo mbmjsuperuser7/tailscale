@@ -8,13 +8,15 @@ import (
 	"tailscale.com/types/key"
 )
 
-// PacketFilter reports whether a client may relay a WireGuard packet from src to dst.
+// PacketFilter reports whether a client may relay a packet from src to dst. disco is true for a
+// path-discovery (disco) message, which carries no data; the filter decides whether to pass it.
 //
-// Horizon (PRVIS) decides per packet who may relay to whom: traffic to or from Horizon's own
-// endpoint is always carried; device-to-device traffic only between devices whose workspace has
-// an HDR entitlement and a link between them. The decision is made from memory (a map lookup),
-// so it does not slow the relay down. The filter must be fast and must not block.
-type PacketFilter func(src, dst key.NodePublic) bool
+// Horizon (PRVIS) decides per packet who may relay to whom, from memory (a map lookup), so it does not
+// slow the relay down. The filter must be fast and must not block. Two relay roles use it (2026-12-10):
+//   - HDR relay: device-to-device data only between linked devices of a workspace with HDR; disco
+//     messages pass for everyone, so devices can find direct paths; traffic to Horizon is not carried;
+//   - Horizon control relay: only traffic to or from Horizon's own endpoint, disco included.
+type PacketFilter func(src, dst key.NodePublic, disco bool) bool
 
 // dropReasonHorizonPolicy is recorded when the PacketFilter refuses a packet.
 const dropReasonHorizonPolicy dropReason = "horizon_policy"
@@ -29,15 +31,10 @@ func (s *Server) SetPacketFilter(f PacketFilter) {
 }
 
 // relayRefused reports whether the installed filter refuses contents from src to dst.
-// Path-discovery (disco) messages are never refused: two devices need them to find a direct path,
-// and a workspace without HDR depends on direct paths.
 func (s *Server) relayRefused(src, dst key.NodePublic, contents []byte) bool {
 	f := s.packetFilter.Load()
 	if f == nil {
 		return false
 	}
-	if disco.LooksLikeDiscoWrapper(contents) {
-		return false
-	}
-	return !(*f)(src, dst)
+	return !(*f)(src, dst, disco.LooksLikeDiscoWrapper(contents))
 }

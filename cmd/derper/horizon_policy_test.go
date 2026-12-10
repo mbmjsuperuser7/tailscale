@@ -53,19 +53,31 @@ func TestAllowRule(t *testing.T) {
 	}
 	cases := []struct {
 		name     string
+		role     string
 		src, dst key.NodePublic
+		disco    bool
 		want     bool
 	}{
-		{"device to Horizon (free for everyone)", f.b1, f.platform, true},
-		{"Horizon to device", f.platform, f.b1, true},
-		{"linked pair, HDR workspace", f.a1, f.a2, true},
-		{"linked pair, reverse direction", f.a2, f.a1, true},
-		{"no link (no HDR or other workspace)", f.a1, f.b1, false},
-		{"unknown source", f.stranger, f.platform, false},
-		{"unknown destination", f.a1, f.stranger, false},
+		// HDR relay: subscribers' device-to-device data only; never Horizon traffic.
+		{"hdr: linked pair, HDR workspace", roleHDR, f.a1, f.a2, false, true},
+		{"hdr: linked pair, reverse direction", roleHDR, f.a2, f.a1, false, true},
+		{"hdr: no link (no HDR or other workspace)", roleHDR, f.a1, f.b1, false, false},
+		{"hdr: device to Horizon is not HDR traffic", roleHDR, f.b1, f.platform, false, false},
+		{"hdr: Horizon to device is not HDR traffic", roleHDR, f.platform, f.b1, false, false},
+		{"hdr: unknown destination", roleHDR, f.a1, f.stranger, false, false},
+		{"hdr: disco between unlinked devices passes", roleHDR, f.a1, f.b1, true, true},
+		{"hdr: disco from a device not in the snapshot passes", roleHDR, f.stranger, f.b1, true, true},
+		// Control relay: only traffic to or from Horizon's endpoint.
+		{"control: device to Horizon", roleControl, f.b1, f.platform, false, true},
+		{"control: Horizon to device", roleControl, f.platform, f.b1, false, true},
+		{"control: device not in the snapshot to Horizon (admission decides)", roleControl, f.stranger, f.platform, false, true},
+		{"control: disco to Horizon", roleControl, f.a1, f.platform, true, true},
+		{"control: linked devices refused", roleControl, f.a1, f.a2, false, false},
+		{"control: disco between devices refused", roleControl, f.a1, f.a2, true, false},
+		{"unknown role relays nothing", "", f.b1, f.platform, false, false},
 	}
 	for _, c := range cases {
-		if got := p.allow(c.src, c.dst); got != c.want {
+		if got := p.allow(c.role, c.src, c.dst, c.disco); got != c.want {
 			t.Errorf("%s: allow=%v, want %v", c.name, got, c.want)
 		}
 	}
@@ -94,9 +106,11 @@ func TestBuildRejectsBadInput(t *testing.T) {
 
 func TestNoSnapshotRelaysNothing(t *testing.T) {
 	f := newFixture()
-	r := &horizonRelayRule{}
-	if r.Allow(f.a1, f.platform) {
-		t.Error("relayed with no snapshot ever loaded")
+	for _, role := range []string{roleHDR, roleControl} {
+		r := &horizonRelayRule{role: role}
+		if r.Allow(f.a1, f.platform, false) || r.Allow(f.a1, f.a2, false) {
+			t.Errorf("%s: relayed with no snapshot ever loaded", role)
+		}
 	}
 }
 
@@ -111,7 +125,9 @@ func authority(t *testing.T, current *atomic.Pointer[horizonSnapshot], status *a
 			http.Error(w, "down", int(code))
 			return
 		}
-		var in struct{ ETag string `json:"etag"` }
+		var in struct {
+			ETag string `json:"etag"`
+		}
 		json.NewDecoder(req.Body).Decode(&in)
 		seenEtag.Store(in.ETag)
 		s := current.Load()
@@ -136,12 +152,12 @@ func TestRefreshCacheAndOutage(t *testing.T) {
 	srv := authority(t, &current, &status, &seen)
 	defer srv.Close()
 
-	r := &horizonRelayRule{url: srv.URL, tokenFile: tokenFile, cacheFile: filepath.Join(dir, "policy.json"), client: srv.Client()}
+	r := &horizonRelayRule{role: roleHDR, url: srv.URL, tokenFile: tokenFile, cacheFile: filepath.Join(dir, "policy.json"), client: srv.Client()}
 	ctx := context.Background()
 	if err := r.refresh(ctx); err != nil {
 		t.Fatalf("first refresh: %v", err)
 	}
-	if !r.Allow(f.a1, f.a2) || r.Allow(f.a1, f.b1) {
+	if !r.Allow(f.a1, f.a2, false) || r.Allow(f.a1, f.b1, false) {
 		t.Fatal("rule not applied after the first refresh")
 	}
 	if fi, err := os.Stat(r.cacheFile); err != nil || fi.Mode().Perm() != 0o600 {
@@ -162,7 +178,7 @@ func TestRefreshCacheAndOutage(t *testing.T) {
 	if err := r.refresh(ctx); err != nil {
 		t.Fatalf("new revision: %v", err)
 	}
-	if r.Allow(f.a1, f.a2) {
+	if r.Allow(f.a1, f.a2, false) {
 		t.Error("withdrawn link still relayed")
 	}
 
@@ -171,8 +187,8 @@ func TestRefreshCacheAndOutage(t *testing.T) {
 	if err := r.refresh(ctx); err == nil {
 		t.Error("outage not reported")
 	}
-	if !r.Allow(f.b1, f.platform) {
-		t.Error("an authority outage cut devices off")
+	if p := r.cur.Load(); p == nil || p.revision != 8 || !p.allow(roleControl, f.b1, f.platform, false) {
+		t.Error("an authority outage dropped the last snapshot")
 	}
 
 	// Tampered body (etag does not match the content): refused, last snapshot kept.
@@ -185,14 +201,14 @@ func TestRefreshCacheAndOutage(t *testing.T) {
 	if err := r.refresh(ctx); err == nil {
 		t.Error("snapshot with a wrong etag accepted")
 	}
-	if r.Allow(f.a1, f.b1) {
+	if r.Allow(f.a1, f.b1, false) {
 		t.Error("tampered link applied")
 	}
 
 	// Restart: the cache is loaded before the authority answers.
-	r2 := &horizonRelayRule{cacheFile: r.cacheFile}
+	r2 := &horizonRelayRule{role: roleControl, cacheFile: r.cacheFile}
 	r2.loadCache()
-	if !r2.Allow(f.b1, f.platform) || r2.Allow(f.a1, f.a2) {
+	if p := r2.cur.Load(); p == nil || p.revision != 8 || !r2.Allow(f.b1, f.platform, false) || r2.Allow(f.a1, f.a2, false) {
 		t.Error("cache did not restore the last good snapshot (revision 8)")
 	}
 }

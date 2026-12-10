@@ -20,20 +20,22 @@ func TestRelayRefused(t *testing.T) {
 	if s.relayRefused(a, b, wg) {
 		t.Fatal("no filter installed: every packet must be relayed")
 	}
-	calls := 0
-	s.SetPacketFilter(func(src, dst key.NodePublic) bool { calls++; return src == a && dst == b })
+	var sawDisco []bool
+	s.SetPacketFilter(func(src, dst key.NodePublic, isDisco bool) bool {
+		sawDisco = append(sawDisco, isDisco)
+		return (src == a && dst == b) || isDisco
+	})
 	if s.relayRefused(a, b, wg) {
 		t.Error("allowed pair refused")
 	}
 	if !s.relayRefused(b, a, wg) {
 		t.Error("refused pair relayed")
 	}
-	before := calls
 	if s.relayRefused(b, a, discoMsg) {
-		t.Error("disco message refused; direct paths could not be set up")
+		t.Error("disco message refused although the filter passes disco")
 	}
-	if calls != before {
-		t.Error("the filter must not be consulted for disco messages")
+	if len(sawDisco) != 3 || sawDisco[0] || sawDisco[1] || !sawDisco[2] {
+		t.Errorf("filter must be told which packets are disco: %v", sawDisco)
 	}
 	s.SetPacketFilter(nil)
 	if s.relayRefused(b, a, wg) {
