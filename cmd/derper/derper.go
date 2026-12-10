@@ -196,6 +196,7 @@ func main() {
 	s.SetTailscaledSocketPath(*socket)
 	s.SetVerifyClientURL(*verifyClientURL)
 	s.SetVerifyClientURLFailOpen(*verifyFailOpen)
+	setupHorizonRelayRule(ctx, s) // Horizon (PRVIS): per-packet relay rule from memory
 	if *disallowAppNames != "" {
 		s.SetDisallowedAppNames(strings.Split(*disallowAppNames, ","))
 	}

@@ -133,6 +133,8 @@ type Server struct {
 	// before failing when writing to a client.
 	WriteTimeout time.Duration
 
+	packetFilter atomic.Pointer[PacketFilter] // Horizon: per-packet relay rule (nil: relay all)
+
 	privateKey  key.NodePrivate
 	publicKey   key.NodePublic
 	logf        logger.Logf
@@ -557,6 +559,7 @@ func genDroppedCounters() {
 		dropReasonQueueTail,
 		dropReasonWriteError,
 		dropReasonDupClient,
+		dropReasonHorizonPolicy,
 	}
 
 	for _, dr := range dropReasons {
@@ -1477,6 +1480,13 @@ func (c *sclient) handleFrameSendPacket(_ derp.FrameType, fl uint32) error {
 	contents := *buf
 	c.packetsRecv.Add(1)
 	c.bytesRecv.Add(uint64(len(contents)))
+
+	// Horizon: refuse what the relay rule does not allow, before any forwarding (memory lookup only).
+	if s.relayRefused(c.key, dstKey, contents) {
+		s.recordDrop(contents, c.key, dstKey, dropReasonHorizonPolicy)
+		s.putPacketBuf(buf)
+		return nil
+	}
 
 	dst, fwd, dstLen := c.lookupDest(dstKey)
 
