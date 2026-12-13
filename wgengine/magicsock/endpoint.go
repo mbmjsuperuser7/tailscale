@@ -469,6 +469,9 @@ type endpointState struct {
 	// disco handling due to https://github.com/tailscale/tailscale/issues/7078.
 	lastGotPingTxID stun.TxID
 
+	// hzRxPing is the last time the peer probed us from this endpoint, network map or not (Horizon).
+	hzRxPing time.Time
+
 	// callMeMaybeTime, if non-zero, is the time this endpoint
 	// was advertised last via a call-me-maybe disco message.
 	callMeMaybeTime time.Time
@@ -1428,8 +1431,11 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 	de.lastFullPing = now
 	// Horizon (PRVIS fork): hold back public IPv4 probes and send the opener when stock traversal failed.
 	hzAct := de.hzActionLocked(now)
-	if hzAct.opener > 0 {
-		de.hzSendOpenersLocked(hzAct.opener)
+	if hzAct.trace {
+		de.hzStartTraceLocked()
+	}
+	if hzAct.opener {
+		de.hzSendOpenersLocked()
 	}
 	var sentAny bool
 	for ep, st := range de.endpointState {
@@ -1457,7 +1463,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if buildfeatures.HasNATTraversal && hzAct.opener > 0 && derpAddr.IsValid() {
+	if buildfeatures.HasNATTraversal && hzAct.opener && derpAddr.IsValid() {
 		// Horizon: the opener has just opened our NAT towards the peer; ask the peer to probe us now.
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() && !hzAct.skipPublic {
@@ -1830,6 +1836,7 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		if !duplicatePing {
 			st.lastGotPingTxID = forRxPingTxID
 		}
+		st.hzRxPing = time.Now() // Horizon
 		if st.lastGotPing.IsZero() {
 			// Already-known endpoint from the network map.
 			return duplicatePing
@@ -1843,6 +1850,7 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 	de.endpointState[ep] = &endpointState{
 		lastGotPing:     time.Now(),
 		lastGotPingTxID: forRxPingTxID,
+		hzRxPing:        time.Now(), // Horizon
 	}
 
 	// If for some reason this gets very large, do some cleanup.

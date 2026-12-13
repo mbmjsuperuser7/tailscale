@@ -40,8 +40,11 @@ const (
 	hzRoundWait   = 5 * time.Second  // a round that opens nothing within this has failed
 	hzCMMRecent   = 3 * time.Second  // responder probes public endpoints this long after CallMeMaybe
 	hzGotPingKeep = 30 * time.Second // an endpoint the peer probed us from stays probe-able
-	hzMinTTL      = 2
-	hzMaxTTL      = 8
+	hzMinTTL      = 2                // TTL 1 dies inside our own router before it is recorded
+	hzMaxTTL      = 8                // openers never go further, whatever the trace found
+	hzTraceMax    = 12               // trace at most this many hops
+	hzTraceWait   = 500 * time.Millisecond
+	hzTraceSilent = 3 // consecutive silent hops that end the trace
 )
 
 type hzPhase uint8
@@ -64,20 +67,40 @@ func (p hzPhase) String() string {
 }
 
 // hzPunch is the per-peer opener state; guarded by endpoint.mu.
+//
+// The opener must die before the far router: one packet that reaches it is recorded there and spoils
+// the round (the clash this method exists to avoid). So the opener first traces the path to each
+// public address of the peer with a separate socket (a different port, so the trace itself spoils
+// nothing) and learns the ceiling: the highest TTL that still got "time exceeded" from a router that
+// is not the peer. Openers are then sent with every TTL from hzMinTTL up to the ceiling, which also
+// covers a second NAT layer on our side (carrier-grade NAT). Without a trace result only hzMinTTL is
+// used. The TTL is never raised by guessing.
 type hzPunch struct {
 	failingSince mono.Time // first discovery round without a direct path
 	phase        hzPhase
 	phaseAt      mono.Time
-	fired        mono.Time // when the opener of the current round was sent
-	ttl          int       // TTL of the next or current opener
-	good         int       // TTL that last led to a direct path, tried first next time
+	fired        mono.Time // when the openers of the current round were sent
 	cmmAt        mono.Time // last CallMeMaybe received from the peer
+	rounds       int       // opener rounds since the path was last direct
+	ceil         map[netip.Addr]int
+	tracing      bool
 }
 
 // hzAction tells sendDiscoPingsLocked what to do in this discovery round.
 type hzAction struct {
 	skipPublic bool // send no ordinary pings to public IPv4 endpoints of the peer
-	opener     int  // > 0: send openers with this TTL to them, then CallMeMaybe
+	opener     bool // send the openers to them, then CallMeMaybe
+	trace      bool // trace the path to them now (opener only, at the start of a quiet period)
+}
+
+// ttlsFor returns the opener TTLs for the peer address a.
+func (p *hzPunch) ttlsFor(a netip.Addr) []int {
+	top := min(max(p.ceil[a], hzMinTTL), hzMaxTTL)
+	ttls := make([]int, 0, top-hzMinTTL+1)
+	for t := hzMinTTL; t <= top; t++ {
+		ttls = append(ttls, t)
+	}
+	return ttls
 }
 
 // step advances the state machine. direct: a direct (non-relay) path is in use. publicPeer: the peer
@@ -87,10 +110,9 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 	if direct || !publicPeer {
 		note := ""
 		if direct && p.phase != hzStock {
-			p.good = p.ttl
 			note = "direct path open"
 		}
-		p.failingSince, p.phase, p.fired = 0, hzStock, 0
+		p.failingSince, p.phase, p.fired, p.rounds = 0, hzStock, 0, 0
 		return hzAction{}, note
 	}
 	if p.failingSince.IsZero() {
@@ -102,7 +124,7 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 			return hzAction{}, ""
 		}
 		p.phase, p.phaseAt, p.cmmAt = hzQuiet, now, 0
-		return hzAction{skipPublic: true}, "no direct path after stock traversal; going quiet"
+		return hzAction{skipPublic: true, trace: isOpener}, "no direct path after stock traversal; going quiet"
 	case hzQuiet:
 		if now.Sub(p.phaseAt) < hzQuietFor {
 			// A responder answers the deliberate CallMeMaybe of the opener even while its own quiet period is
@@ -116,25 +138,15 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 		return hzAction{skipPublic: now.Sub(p.cmmAt) >= hzCMMRecent}, ""
 	}
 	if p.fired.IsZero() {
-		if p.ttl < hzMinTTL || p.ttl > hzMaxTTL {
-			p.ttl = hzMinTTL
-			if p.good >= hzMinTTL && p.good <= hzMaxTTL {
-				p.ttl = p.good
-			}
-		}
 		p.fired = now
-		return hzAction{skipPublic: true, opener: p.ttl}, "opener round"
+		p.rounds++
+		return hzAction{skipPublic: true, opener: true}, "opener round"
 	}
 	if now.Sub(p.fired) < hzRoundWait {
 		return hzAction{skipPublic: true}, ""
 	}
-	p.good = 0
-	p.ttl++
-	if p.ttl > hzMaxTTL {
-		p.ttl = hzMinTTL
-	}
 	p.phase, p.phaseAt, p.fired, p.cmmAt = hzQuiet, now, 0, 0
-	return hzAction{skipPublic: true}, "round failed; going quiet, next TTL"
+	return hzAction{skipPublic: true, trace: true}, "round failed; going quiet"
 }
 
 // hzPublicV4 reports whether an endpoint is a public IPv4 address, the only kind held back.
@@ -168,7 +180,7 @@ func (de *endpoint) hzActionLocked(now mono.Time) hzAction {
 		if isOpener {
 			role = "opener"
 		}
-		de.c.logf("magicsock: horizon punch %v (%s, ttl %d): %s", de.publicKey.ShortString(), role, de.hz.ttl, note)
+		de.c.logf("magicsock: horizon punch %v (%s, round %d): %s", de.publicKey.ShortString(), role, de.hz.rounds, note)
 	}
 	return act
 }
@@ -178,17 +190,59 @@ func (de *endpoint) hzSkipLocked(act hzAction, ap netip.AddrPort, st *endpointSt
 	if !act.skipPublic || !hzPublicV4(ap) {
 		return false
 	}
-	return st.lastGotPing.IsZero() || time.Since(st.lastGotPing) > hzGotPingKeep
+	// hzRxPing, not lastGotPing: stock leaves lastGotPing zero for endpoints that are in the network
+	// map, so the opener would never answer the probe that just got in (found on staging, 2026-12-13).
+	return st.hzRxPing.IsZero() || time.Since(st.hzRxPing) > hzGotPingKeep
 }
 
-// hzSendOpenersLocked sends the opener to every public IPv4 endpoint of the peer. de.mu must be held.
-func (de *endpoint) hzSendOpenersLocked(ttl int) {
+// hzSendOpenersLocked sends the openers to every public IPv4 endpoint of the peer. de.mu must be held.
+func (de *endpoint) hzSendOpenersLocked() {
 	for ap := range de.endpointState {
 		if !hzPublicV4(ap) {
 			continue
 		}
-		if err := de.c.hzSendOpener(ap, ttl); err != nil {
-			de.c.logf("magicsock: horizon punch %v: opener to %v: %v", de.publicKey.ShortString(), ap, err)
+		ttls := de.hz.ttlsFor(ap.Addr())
+		for _, ttl := range ttls {
+			if err := de.c.hzSendOpener(ap, ttl); err != nil {
+				de.c.logf("magicsock: horizon punch %v: opener to %v: %v", de.publicKey.ShortString(), ap, err)
+				break
+			}
+		}
+		de.c.logf("magicsock: horizon punch %v: openers to %v with TTL %v", de.publicKey.ShortString(), ap, ttls)
+	}
+}
+
+// hzStartTraceLocked traces, in the background, the path to each public IPv4 address of the peer and
+// stores the TTL ceilings. de.mu must be held.
+func (de *endpoint) hzStartTraceLocked() {
+	if de.hz.tracing {
+		return
+	}
+	var dsts []netip.AddrPort
+	seen := map[netip.Addr]bool{}
+	for ap := range de.endpointState {
+		if hzPublicV4(ap) && !seen[ap.Addr()] {
+			seen[ap.Addr()] = true
+			dsts = append(dsts, ap)
 		}
 	}
+	if len(dsts) == 0 {
+		return
+	}
+	de.hz.tracing = true
+	go func() {
+		ceil := make(map[netip.Addr]int, len(dsts))
+		for _, ap := range dsts {
+			c, hops, err := de.c.hzTraceCeiling(ap)
+			if err != nil {
+				de.c.logf("magicsock: horizon punch %v: trace to %v: %v; openers use TTL %d only", de.publicKey.ShortString(), ap.Addr(), err, hzMinTTL)
+			} else {
+				de.c.logf("magicsock: horizon punch %v: trace to %v: routers %v; openers up to TTL %d", de.publicKey.ShortString(), ap.Addr(), hops, min(max(c, hzMinTTL), hzMaxTTL))
+			}
+			ceil[ap.Addr()] = c
+		}
+		de.mu.Lock()
+		de.hz.ceil, de.hz.tracing = ceil, false
+		de.mu.Unlock()
+	}()
 }
