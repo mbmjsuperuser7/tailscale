@@ -1460,7 +1460,9 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 	if buildfeatures.HasNATTraversal && hzAct.opener > 0 && derpAddr.IsValid() {
 		// Horizon: the opener has just opened our NAT towards the peer; ask the peer to probe us now.
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
-	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() {
+	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() && !hzAct.skipPublic {
+		// Horizon: no routine CallMeMaybe while public probes are held back; it would make the peer probe us
+		// and re-record its probe on our router (found on staging, 2026-12-13).
 		// Have our magicsock.Conn figure out its STUN endpoint (if
 		// it doesn't know already) and then send a CallMeMaybe
 		// message to our peer via DERP informing them that we've

@@ -28,11 +28,21 @@ func TestHorizonPunchStateMachine(t *testing.T) {
 		t.Fatalf("quiet: %+v %q", a, note)
 	}
 	r.step(at(0), false, true, false)
+	r.cmmAt = at(9 * time.Second) // a routine CallMeMaybe before the quiet period is forgotten when it starts
 	if a, _ := r.step(at(10*time.Second), false, true, false); !a.skipPublic {
 		t.Fatalf("responder quiet: %+v", a)
 	}
 	if a, _ := o.step(at(44*time.Second), false, true, true); a.opener != 0 || !a.skipPublic {
 		t.Fatalf("quiet not over: %+v", a)
+	}
+	// the responder answers a CallMeMaybe that arrives just before its own quiet period ends
+	r.cmmAt = at(44 * time.Second)
+	if a, _ := r.step(at(44*time.Second), false, true, false); a.skipPublic {
+		t.Fatalf("responder must answer CallMeMaybe in quiet: %+v", a)
+	}
+	r.cmmAt = 0
+	if a, _ := r.step(at(44*time.Second), false, true, false); !a.skipPublic {
+		t.Fatalf("responder quiet without CallMeMaybe: %+v", a)
 	}
 	// first round: opener with TTL 2, responder probes only after CallMeMaybe
 	if a, _ := o.step(at(45*time.Second), false, true, true); a.opener != hzMinTTL || !a.skipPublic {

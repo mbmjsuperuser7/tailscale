@@ -101,11 +101,13 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 		if now.Sub(p.failingSince) < hzGrace {
 			return hzAction{}, ""
 		}
-		p.phase, p.phaseAt = hzQuiet, now
+		p.phase, p.phaseAt, p.cmmAt = hzQuiet, now, 0
 		return hzAction{skipPublic: true}, "no direct path after stock traversal; going quiet"
 	case hzQuiet:
 		if now.Sub(p.phaseAt) < hzQuietFor {
-			return hzAction{skipPublic: true}, ""
+			// A responder answers the deliberate CallMeMaybe of the opener even while its own quiet period is
+			// still running (the two clocks differ by a moment); no routine CallMeMaybe is sent in this mode.
+			return hzAction{skipPublic: isOpener || now.Sub(p.cmmAt) >= hzCMMRecent}, ""
 		}
 		p.phase, p.phaseAt, p.fired = hzRound, now, 0
 	}
@@ -131,7 +133,7 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 	if p.ttl > hzMaxTTL {
 		p.ttl = hzMinTTL
 	}
-	p.phase, p.phaseAt, p.fired = hzQuiet, now, 0
+	p.phase, p.phaseAt, p.fired, p.cmmAt = hzQuiet, now, 0, 0
 	return hzAction{skipPublic: true}, "round failed; going quiet, next TTL"
 }
 
