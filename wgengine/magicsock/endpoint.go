@@ -95,6 +95,7 @@ type endpoint struct {
 	sentPing           map[stun.TxID]sentPing
 	endpointState      map[netip.AddrPort]*endpointState // netip.AddrPort type for key (instead of [epAddr]) as [endpointState] is irrelevant for Geneve-encapsulated paths
 	isCallMeMaybeEP    map[netip.AddrPort]bool
+	hz                 hzPunch // Horizon direct-path opener state (horizon_punch.go)
 
 	// The following fields are related to the new "silent disco"
 	// implementation that's a WIP as of 2022-10-20.
@@ -1425,6 +1426,11 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		return // skip when direct UDP is disabled
 	}
 	de.lastFullPing = now
+	// Horizon (PRVIS fork): hold back public IPv4 probes and send the opener when stock traversal failed.
+	hzAct := de.hzActionLocked(now)
+	if hzAct.opener > 0 {
+		de.hzSendOpenersLocked(hzAct.opener)
+	}
 	var sentAny bool
 	for ep, st := range de.endpointState {
 		if st.shouldDeleteLocked() {
@@ -1432,6 +1438,9 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 			continue
 		}
 		if runtime.GOOS == "js" {
+			continue
+		}
+		if de.hzSkipLocked(hzAct, ep, st) {
 			continue
 		}
 		if !st.lastPing.IsZero() && now.Sub(st.lastPing) < discoPingInterval {
@@ -1448,7 +1457,10 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() {
+	if buildfeatures.HasNATTraversal && hzAct.opener > 0 && derpAddr.IsValid() {
+		// Horizon: the opener has just opened our NAT towards the peer; ask the peer to probe us now.
+		go de.c.enqueueCallMeMaybe(derpAddr, de)
+	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() {
 		// Have our magicsock.Conn figure out its STUN endpoint (if
 		// it doesn't know already) and then send a CallMeMaybe
 		// message to our peer via DERP informing them that we've
@@ -2209,6 +2221,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 		st.lastPing = 0
 	}
 	monoNow := mono.Now()
+	de.hz.cmmAt = monoNow // Horizon: a responder probes the public endpoints of the peer right after this
 	de.sendDiscoPingsLocked(monoNow, false)
 
 	// This hook is required to trigger peer relay path discovery around
