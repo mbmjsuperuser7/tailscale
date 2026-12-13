@@ -81,7 +81,19 @@ func (c *Conn) hzTraceCeiling(dst netip.AddrPort) (int, []netip.Addr, error) {
 	return hzTrace(ic, rc, lport, dst, hzTraceWait)
 }
 
-// hzTrace sends one byte to dst with TTL 1, 2, ... and reads the ICMP answers from ic. It returns the
+// hzTracePort is the destination port of the trace probe with this TTL: the classic traceroute ports,
+// never the port of the peer. The last probe does reach the far router, and a Linux router that has
+// recorded an unsolicited packet to a port gives every new outgoing flow from that port a random
+// one (found on staging, 2026-12-13); probing another port leaves the peer's port untouched.
+func hzTracePort(ttl int, peerPort uint16) uint16 {
+	p := uint16(33433 + ttl)
+	if p == peerPort {
+		p += 100
+	}
+	return p
+}
+
+// hzTrace sends one byte to the address of dst (on hzTracePort) with TTL 1, 2, ... and reads the ICMP answers from ic. It returns the
 // ceiling: the highest TTL that got "time exceeded" from a router other than dst, with no answer
 // from dst (or any refusal) at or below it; and the routers seen. It stops when dst answers, when
 // something refuses the packet, after hzTraceSilent silent hops in a row, or at hzTraceMax.
@@ -90,10 +102,11 @@ func hzTrace(ic net.PacketConn, rc syscall.RawConn, lport uint16, dst netip.Addr
 	ceiling, silent := 0, 0
 	buf := make([]byte, 1500)
 	for ttl := 1; ttl <= hzTraceMax; ttl++ {
-		if err := hzSendTTL(rc, dst, ttl); err != nil {
+		probe := netip.AddrPortFrom(dst.Addr(), hzTracePort(ttl, dst.Port()))
+		if err := hzSendTTL(rc, probe, ttl); err != nil {
 			return ceiling, hops, err
 		}
-		from, exceeded, ok := hzAwaitICMP(ic, buf, lport, dst, time.Now().Add(wait))
+		from, exceeded, ok := hzAwaitICMP(ic, buf, lport, probe, time.Now().Add(wait))
 		switch {
 		case !ok:
 			silent++

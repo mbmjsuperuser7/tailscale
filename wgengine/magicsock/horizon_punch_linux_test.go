@@ -63,6 +63,7 @@ func TestHorizonOpenerTTLIsPerPacket(t *testing.T) {
 type hzFakeICMP struct {
 	msgs  [][]byte
 	froms []netip.Addr
+	extra int // queued answers that do not belong to a probe of their own
 }
 
 type hzTimeout struct{}
@@ -89,7 +90,9 @@ func (f *hzFakeICMP) SetDeadline(time.Time) error               { return nil }
 func (f *hzFakeICMP) SetReadDeadline(time.Time) error           { return nil }
 func (f *hzFakeICMP) SetWriteDeadline(time.Time) error          { return nil }
 
+// add queues the answer to the probe with this TTL (len of the queue + 1 unless given).
 func (f *hzFakeICMP) add(t *testing.T, from string, typ icmp.Type, lport uint16, dst netip.AddrPort) {
+	dst = netip.AddrPortFrom(dst.Addr(), hzTracePort(len(f.msgs)+1-f.extra, dst.Port()))
 	inner := make([]byte, 28)
 	inner[0], inner[9] = 0x45, 17
 	d := dst.Addr().As4()
@@ -131,14 +134,20 @@ func TestHorizonTraceCeiling(t *testing.T) {
 	// The staging path India to Germany: own router, two transit routers, then the far router refuses.
 	// An unrelated error (another port) is ignored.
 	f := &hzFakeICMP{}
+	f.add(t, "172.20.30.1", te, lport+1, dst) // another socket: ignored
+	f.extra++
 	f.add(t, "172.20.30.1", te, lport, dst)
-	f.add(t, "9.9.9.9", te, lport+1, dst)
 	f.add(t, "198.18.10.1", te, lport, dst)
 	f.add(t, "203.0.113.11", te, lport, dst)
 	f.add(t, "127.0.0.1", un, lport, dst)
 	c, hops, err := hzTrace(f, rc, lport, dst, 10*time.Millisecond)
 	if err != nil || c != 3 || len(hops) != 3 || hops[2] != netip.MustParseAddr("203.0.113.11") {
 		t.Fatalf("ceiling %d hops %v err %v, want 3", c, hops, err)
+	}
+
+	// An answer about the peer port itself (not a trace probe) is ignored as well.
+	if hzTracePort(1, 33434) == 33434 || hzTracePort(2, 41641) != 33435 {
+		t.Fatal("trace ports")
 	}
 
 	// A silent hop in the middle is fine once a later one answers; three silent hops end the trace.

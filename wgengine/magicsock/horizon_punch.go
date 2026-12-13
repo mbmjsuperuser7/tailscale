@@ -12,7 +12,9 @@ package magicsock
 // customers have no relay at all.
 //
 // When the stock attempt has not found a direct path within hzGrace, both sides stop probing the
-// public IPv4 endpoints of the peer for hzQuietFor, so the stale router records expire. Then the side
+// IPv4 endpoints of the peer for hzQuietFor, so the stale router records expire. That includes the
+// private ones: a probe to a private address of a peer elsewhere still leaves through our router,
+// and a Linux router keeps the random port it gave us for as long as any such flow is alive. Then the side
 // with the lower disco key (the opener) sends a one-byte packet with a small TTL to each public
 // endpoint of the peer: it passes its own NAT, opening it towards the peer, and dies before the far
 // router. It then sends CallMeMaybe over the relay. The other side (the responder) probes the
@@ -20,8 +22,8 @@ package magicsock
 // records nothing foreign, so its port stays. If no direct path follows within hzRoundWait, both
 // go quiet again and the opener tries the next TTL. Once direct, nothing differs from stock.
 //
-// Private, CGNAT and IPv6 endpoints are always probed as usual; only public IPv4 endpoints of the
-// peer are held back, and an endpoint the peer already probed us from may always be probed.
+// IPv6 endpoints are always probed as usual; an endpoint the peer already probed us from may always
+// be probed. Openers go only to public IPv4 endpoints.
 
 import (
 	"net/netip"
@@ -88,7 +90,7 @@ type hzPunch struct {
 
 // hzAction tells sendDiscoPingsLocked what to do in this discovery round.
 type hzAction struct {
-	skipPublic bool // send no ordinary pings to public IPv4 endpoints of the peer
+	skipPublic bool // send no ordinary pings to IPv4 endpoints of the peer
 	opener     bool // send the openers to them, then CallMeMaybe
 	trace      bool // trace the path to them now (opener only, at the start of a quiet period)
 }
@@ -187,7 +189,7 @@ func (de *endpoint) hzActionLocked(now mono.Time) hzAction {
 
 // hzSkipLocked reports whether an ordinary ping to ap is held back this round. de.mu must be held.
 func (de *endpoint) hzSkipLocked(act hzAction, ap netip.AddrPort, st *endpointState) bool {
-	if !act.skipPublic || !hzPublicV4(ap) {
+	if !act.skipPublic || !ap.Addr().Unmap().Is4() {
 		return false
 	}
 	// hzRxPing, not lastGotPing: stock leaves lastGotPing zero for endpoints that are in the network
