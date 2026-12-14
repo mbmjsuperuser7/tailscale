@@ -74,3 +74,24 @@ func TestHorizonAnswerNeedsUnchangedEndpoints(t *testing.T) {
 		t.Fatal("answer to a CallMeMaybe with old endpoints counted")
 	}
 }
+
+// The probe an answer lets out waits until a peer reported the address it sees after our endpoints changed, at most hzSettle.
+func TestHorizonSettled(t *testing.T) {
+	c := newConn(t.Logf)
+	now := mono.Now()
+	if !c.hzSettled(now) {
+		t.Fatal("no endpoint change recorded: must not wait")
+	}
+	c.hzEpSetAt.Store(int64(now.Add(-time.Second)))
+	if c.hzSettled(now) {
+		t.Fatal("endpoints changed 1 s ago, nothing confirmed: must wait")
+	}
+	c.hzReflectedAt.Store(int64(now.Add(-500 * time.Millisecond)))
+	if !c.hzSettled(now) {
+		t.Fatal("a peer reported our address after the change: must not wait")
+	}
+	c.hzReflectedAt.Store(0)
+	if !c.hzSettled(now.Add(hzSettle)) {
+		t.Fatalf("must not wait longer than %v", hzSettle)
+	}
+}

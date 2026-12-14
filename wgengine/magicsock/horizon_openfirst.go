@@ -19,8 +19,11 @@
 // CallMeMaybe answered ours, or its probe reached us. There is no timer that lets a probe out
 // unanswered: one probe sent too early is enough to give the peer's router the wrong port (staging,
 // 2026-12-14). An answer counts only if our endpoints did not change after our CallMeMaybe; when they
-// change, a handshake in progress starts again with the new ones. Without an answer the handshake is
-// repeated after hzWarmFor; the punch rounds of horizon_punch.go remain the fallback.
+// change, a handshake in progress starts again with the new ones. Our router can give our connections another
+// outside port than STUN saw (two devices behind one router using the same inside port, staging 2026-12-14), and we
+// learn that port only from a peer; so the probe an answer lets out also waits until a peer has reported the address
+// it sees since our endpoints last changed (at most hzSettle). Without an answer the handshake is repeated after
+// hzWarmFor; the punch rounds of horizon_punch.go remain the fallback.
 
 package magicsock
 
@@ -36,8 +39,18 @@ import (
 // long a handshake waits for its answer before it is repeated.
 const hzWarmFor = 25 * time.Second
 
-// hzAnswerWithin: a CallMeMaybe this soon after we sent ours answers it.
-const hzAnswerWithin = 5 * time.Second
+// hzAnswerWithin: a CallMeMaybe this soon after we sent ours answers it (the peer may first wait for its own
+// endpoints to settle, up to hzSettle).
+const hzAnswerWithin = 10 * time.Second
+
+// hzSettle: after our endpoints changed, the probe that an answer lets out waits until a peer has reported the
+// address it sees, at most this long (the handshake itself starts at once: opener and CallMeMaybe do no harm). A router may give our connections another outside port than the one STUN saw (two devices behind one
+// router using the same inside port, staging 2026-12-14); a handshake started before we learned that port tells
+// the peer the wrong one, and the answer then lets out a probe from a port the peer's router does not expect.
+const hzSettle = 2 * time.Second
+
+// hzSettleRetry: how often a waiting handshake looks again.
+const hzSettleRetry = 500 * time.Millisecond
 
 type hzOpenStep uint8
 
@@ -93,7 +106,13 @@ func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endp
 	if hzPunchDisabled() || !hzOpenerSupported || !hzPublicV4(ap) {
 		return false, false
 	}
-	switch hzOpenFirst(now, time.Now(), de.hzAnsweredLocked(now), st.lastPing, st.hzOpenedAt, st.hzRxPing) {
+	answered, settled := de.hzAnsweredLocked(now), de.c.hzSettled(now)
+	step := hzOpenFirst(now, time.Now(), answered && settled, st.lastPing, st.hzOpenedAt, st.hzRxPing)
+	if answered && !settled && step != hzPingNow {
+		de.hzRetryLocked(now) // the answer lets our probe out once our endpoints are confirmed
+		return true, false
+	}
+	switch step {
 	case hzPingNow:
 		return false, false
 	case hzHold:
@@ -115,6 +134,24 @@ func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endp
 	}
 	de.c.logf("magicsock: horizon open-first %v: opener to %v with TTL %v; probe once the peer answers", de.publicKey.ShortString(), ap, ttls)
 	return true, true
+}
+
+// hzSettled reports whether our endpoints are confirmed: a peer reported the address it sees since they last
+// changed, or hzSettle has passed.
+func (c *Conn) hzSettled(now mono.Time) bool {
+	set := mono.Time(c.hzEpSetAt.Load())
+	if set == 0 {
+		return true // no change recorded yet
+	}
+	return mono.Time(c.hzReflectedAt.Load()).After(set) || now.Sub(set) >= hzSettle
+}
+
+// hzRetryLocked makes our own clock look at this peer again shortly. de.mu must be held.
+func (de *endpoint) hzRetryLocked(now mono.Time) {
+	if due := now.Add(hzSettleRetry); de.hz.openDue.IsZero() || !de.hz.openDue.After(now) || due.Before(de.hz.openDue) {
+		de.hz.openDue = due
+	}
+	de.hzScheduleLocked(now, de.hzIsOpenerLocked())
 }
 
 // hzPeerProbedLocked: the peer's probe from st reached us. A probe we hold for that endpoint goes out
@@ -157,6 +194,7 @@ func (de *endpoint) hzRestartLocked() {
 
 // hzEndpointsChanged is called after our advertised endpoints changed.
 func (c *Conn) hzEndpointsChanged() {
+	c.hzEpSetAt.Store(int64(mono.Now()))
 	c.hzEpGen.Add(1)
 	if hzPunchDisabled() || !hzOpenerSupported {
 		return

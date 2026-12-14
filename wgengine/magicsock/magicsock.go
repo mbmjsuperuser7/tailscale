@@ -332,6 +332,11 @@ type Conn struct {
 	// hzEpGen counts changes of our advertised endpoints (Horizon, horizon_openfirst.go).
 	hzEpGen atomic.Uint64
 
+	// hzEpSetAt and hzReflectedAt (mono.Time): when our endpoints last changed, and when a peer last
+	// reported the address it sees (Horizon, horizon_openfirst.go).
+	hzEpSetAt     atomic.Int64
+	hzReflectedAt atomic.Int64
+
 	// peerMap tracks the networkmap Node entity for each peer
 	// by node key, node ID, and discovery key.
 	peerMap peerMap

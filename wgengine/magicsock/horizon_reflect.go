@@ -25,6 +25,7 @@ import (
 
 	"tailscale.com/disco"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/util/mak"
 )
 
@@ -97,6 +98,9 @@ func (r *hzReflected) endpoints(stun4 []netip.AddrPort, now time.Time) []netip.A
 func (c *Conn) hzNotePongLocked(m *disco.Pong, src epAddr) {
 	if hzPunchDisabled() || src.vni.IsSet() || src.ap.Addr() == tailcfg.DerpMagicIPAddr {
 		return
+	}
+	if hzPublicV4(m.Src) {
+		c.hzReflectedAt.Store(int64(mono.Now())) // a peer reported the address it sees (horizon_openfirst.go)
 	}
 	if !c.hzReflect.note(m.Src, time.Now()) {
 		return
