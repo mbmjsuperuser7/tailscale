@@ -114,6 +114,74 @@ func TestHorizonResponderAnswersTheRoundThatEndsItsStockPeriod(t *testing.T) {
 	}
 }
 
+// 2026-12-14 (staging, free workspace): a silent opener never stepped and the pair never connected.
+func TestHorizonOpenerOwnClock(t *testing.T) {
+	t0 := mono.Now()
+	at := func(d time.Duration) mono.Time { return t0.Add(d) }
+	var o hzPunch
+	if _, ok := o.next(at(0), true); ok {
+		t.Fatal("nothing pending: no clock")
+	}
+	o.wantUntil = at(hzWantFor) // the first CallMeMaybe of the peer
+	o.step(at(0), false, true, true)
+	if n, ok := o.next(at(0), true); !ok || n != at(hzGrace) {
+		t.Fatalf("stock: wake at the end of grace, got %v %v", n.Sub(t0), ok)
+	}
+	o.step(at(hzGrace), false, true, true) // quiet
+	if n, ok := o.next(at(hzGrace), true); !ok || n != at(hzGrace+hzQuietFor) {
+		t.Fatalf("quiet: wake at its end, got %v", n.Sub(t0))
+	}
+	if a, note := o.step(at(hzGrace+hzQuietFor), false, true, true); !a.opener || note != "opener round" {
+		t.Fatalf("own clock must reach the opener round: %+v %q", a, note)
+	}
+	if n, ok := o.next(at(hzGrace+hzQuietFor), true); !ok || n != at(hzGrace+hzQuietFor+hzRoundWait) {
+		t.Fatalf("round: wake when it fails, got %v", n.Sub(t0))
+	}
+	if _, ok := o.next(at(hzWantFor), true); ok {
+		t.Fatal("no interest left: the clock stops")
+	}
+	if _, ok := o.next(at(0), false); ok {
+		t.Fatal("a responder has no clock of its own")
+	}
+	// a near deadline is never in the past
+	var q hzPunch
+	q.wantUntil = at(hzWantFor)
+	q.step(at(0), false, true, true)
+	if n, _ := q.next(at(20*time.Second), true); n.Before(at(20*time.Second + hzMinTick)) {
+		t.Fatalf("deadline in the past: %v", n.Sub(t0))
+	}
+}
+
+func TestHorizonResponderReminds(t *testing.T) {
+	t0 := mono.Now()
+	at := func(d time.Duration) mono.Time { return t0.Add(d) }
+	var r hzPunch
+	r.step(at(0), false, true, false)
+	if r.remind(at(1*time.Second), false) {
+		t.Fatal("no reminder during stock traversal")
+	}
+	r.step(at(hzGrace), false, true, false) // quiet
+	if !r.remind(at(hzGrace), false) {
+		t.Fatal("first reminder when waiting starts")
+	}
+	if r.remind(at(hzGrace+10*time.Second), false) {
+		t.Fatal("at most one reminder per interval")
+	}
+	if !r.remind(at(hzGrace+hzInterestEvery), false) {
+		t.Fatal("next reminder after the interval")
+	}
+	r.tick = true
+	if r.remind(at(hzGrace+3*hzInterestEvery), false) {
+		t.Fatal("a reminder needs real traffic, not a clock")
+	}
+	var o hzPunch
+	o.step(at(0), false, true, true)
+	o.step(at(hzGrace), false, true, true)
+	if o.remind(at(hzGrace), true) {
+		t.Fatal("the opener never sends reminders")
+	}
+}
+
 func TestHorizonOpenerTTLs(t *testing.T) {
 	a := netip.MustParseAddr("198.18.10.2")
 	for _, tc := range []struct {

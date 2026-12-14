@@ -1463,8 +1463,9 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
 	derpAddr := de.derpAddr
-	if buildfeatures.HasNATTraversal && hzAct.opener && derpAddr.IsValid() {
+	if buildfeatures.HasNATTraversal && (hzAct.opener || hzAct.interest) && derpAddr.IsValid() {
 		// Horizon: the opener has just opened our NAT towards the peer; ask the peer to probe us now.
+		// Or a waiting responder reminds a silent opener that we still want a path (no probes follow it).
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() && !hzAct.skipPublic {
 		// Horizon: no routine CallMeMaybe while public probes are held back; it would make the peer probe us
@@ -2301,6 +2302,7 @@ func (de *endpoint) stopAndReset() {
 		de.heartBeatTimer.Stop()
 		de.heartBeatTimer = nil
 	}
+	de.hzStopLocked() // Horizon: the opener's own clock ends with the endpoint
 }
 
 // resetLocked clears all the endpoint's p2p state, reverting it to a

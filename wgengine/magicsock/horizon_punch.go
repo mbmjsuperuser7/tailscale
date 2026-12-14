@@ -22,6 +22,14 @@ package magicsock
 // records nothing foreign, so its port stays. If no direct path follows within hzRoundWait, both
 // go quiet again and the opener tries the next TTL. Once direct, nothing differs from stock.
 //
+// An engine steps only when something happens: our own traffic to the peer (heartbeat) or a message
+// from it. On a free workspace no data passes the relay, so the side that only receives stays silent.
+// When that silent side is the opener it never reached its opener round (staging 2026-12-14: a free
+// pair never connected). So once a peer has asked for a path, the opener wakes itself at its phase
+// boundaries for hzWantFor after the last sign of interest; and a responder that still has traffic for
+// the peer sends a CallMeMaybe every hzInterestEvery while it waits. In the quiet and round phases a
+// CallMeMaybe makes nobody probe, so it spoils nothing; it only keeps the opener going.
+//
 // IPv6 endpoints are always probed as usual; an endpoint the peer already probed us from may always
 // be probed. Openers go only to public IPv4 endpoints.
 
@@ -47,6 +55,10 @@ const (
 	hzTraceMax    = 12               // trace at most this many hops
 	hzTraceWait   = 500 * time.Millisecond
 	hzTraceSilent = 3 // consecutive silent hops that end the trace
+
+	hzWantFor       = 3 * time.Minute  // the opener keeps its own clock this long after the last sign of interest
+	hzInterestEvery = 30 * time.Second // a waiting responder with traffic reminds the opener this often
+	hzMinTick       = 100 * time.Millisecond
 )
 
 type hzPhase uint8
@@ -86,6 +98,11 @@ type hzPunch struct {
 	rounds       int       // opener rounds since the path was last direct
 	ceil         map[netip.Addr]int
 	tracing      bool
+	wantUntil    mono.Time   // the opener runs its own clock until then (refreshed by every real event)
+	interestAt   mono.Time   // last reminder sent by a waiting responder
+	timer        *time.Timer // the opener's own clock; nil when not running
+	timerGen     uint64      // which scheduling the running clock belongs to
+	tick         bool        // the current step comes from that clock, not from traffic or a message
 }
 
 // hzAction tells sendDiscoPingsLocked what to do in this discovery round.
@@ -93,6 +110,7 @@ type hzAction struct {
 	skipPublic bool // send no ordinary pings to IPv4 endpoints of the peer
 	opener     bool // send the openers to them, then CallMeMaybe
 	trace      bool // trace the path to them now (opener only, at the start of a quiet period)
+	interest   bool // responder: send a CallMeMaybe only to keep a silent opener going
 }
 
 // ttlsFor returns the opener TTLs for the peer address a.
@@ -159,6 +177,47 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 	return hzAction{skipPublic: true, trace: true}, "round failed; going quiet"
 }
 
+// next reports when the opener must step next on its own clock, and false when its clock should stop:
+// not the opener, nothing pending, or no interest left.
+func (p *hzPunch) next(now mono.Time, isOpener bool) (mono.Time, bool) {
+	if !isOpener || p.failingSince.IsZero() || !now.Before(p.wantUntil) {
+		return 0, false
+	}
+	var at mono.Time
+	switch p.phase {
+	case hzStock:
+		at = p.failingSince.Add(hzGrace)
+	case hzQuiet:
+		at = p.phaseAt.Add(hzQuietFor)
+	default:
+		if p.fired.IsZero() {
+			at = now
+		} else {
+			at = p.fired.Add(hzRoundWait)
+		}
+	}
+	if at.Before(now.Add(hzMinTick)) {
+		at = now.Add(hzMinTick)
+	}
+	if !at.Before(p.wantUntil) {
+		return 0, false
+	}
+	return at, true
+}
+
+// remind reports whether a waiting responder (quiet or round, stepping on its own traffic) sends a
+// reminder CallMeMaybe now.
+func (p *hzPunch) remind(now mono.Time, isOpener bool) bool {
+	if isOpener || p.tick || p.phase == hzStock || p.failingSince.IsZero() {
+		return false
+	}
+	if !p.interestAt.IsZero() && now.Sub(p.interestAt) < hzInterestEvery {
+		return false
+	}
+	p.interestAt = now
+	return true
+}
+
 // hzPublicV4 reports whether an endpoint is a public IPv4 address, the only kind held back.
 func hzPublicV4(ap netip.AddrPort) bool {
 	a := ap.Addr()
@@ -184,7 +243,14 @@ func (de *endpoint) hzActionLocked(now mono.Time) hzAction {
 		}
 	}
 	isOpener := de.c.discoAtomic.Public().Compare(epDisco.key()) < 0
+	if !de.hz.tick {
+		de.hz.wantUntil = now.Add(hzWantFor) // our own traffic or a message from the peer: interest
+	}
 	act, note := de.hz.step(now, direct, publicPeer, isOpener)
+	if !direct && publicPeer {
+		act.interest = de.hz.remind(now, isOpener)
+	}
+	de.hzScheduleLocked(now, isOpener)
 	if note != "" {
 		role := "responder"
 		if isOpener {
@@ -193,6 +259,42 @@ func (de *endpoint) hzActionLocked(now mono.Time) hzAction {
 		de.c.logf("magicsock: horizon punch %v (%s, round %d): %s", de.publicKey.ShortString(), role, de.hz.rounds, note)
 	}
 	return act
+}
+
+// hzScheduleLocked sets or stops the opener's own clock. de.mu must be held.
+func (de *endpoint) hzScheduleLocked(now mono.Time, isOpener bool) {
+	at, ok := de.hz.next(now, isOpener)
+	if de.hz.timer != nil {
+		de.hz.timer.Stop()
+		de.hz.timer = nil
+	}
+	if !ok {
+		return
+	}
+	de.hz.timerGen++
+	gen := de.hz.timerGen
+	de.hz.timer = time.AfterFunc(at.Sub(now), func() { de.hzTick(gen) })
+}
+
+// hzTick is one step of the opener's own clock.
+func (de *endpoint) hzTick(gen uint64) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	if de.hz.timer == nil || de.hz.timerGen != gen { // stopped or replaced meanwhile
+		return
+	}
+	de.hz.timer = nil
+	de.hz.tick = true
+	de.sendDiscoPingsLocked(mono.Now(), false)
+	de.hz.tick = false
+}
+
+// hzStopLocked stops the opener's own clock (the endpoint is being reset). de.mu must be held.
+func (de *endpoint) hzStopLocked() {
+	if de.hz.timer != nil {
+		de.hz.timer.Stop()
+		de.hz.timer = nil
+	}
 }
 
 // hzSkipLocked reports whether an ordinary ping to ap is held back this round. de.mu must be held.
