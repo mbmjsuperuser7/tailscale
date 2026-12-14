@@ -104,6 +104,7 @@ type hzPunch struct {
 	timerGen     uint64      // which scheduling the running clock belongs to
 	tick         bool        // the current step comes from that clock, not from traffic or a message
 	openDue      mono.Time   // open-first: a held probe is due then (horizon_openfirst.go)
+	cmmSentAt    mono.Time   // our last CallMeMaybe to the peer (horizon_openfirst.go)
 }
 
 // hzAction tells sendDiscoPingsLocked what to do in this discovery round.
@@ -309,6 +310,9 @@ func (de *endpoint) hzStopLocked() {
 func (de *endpoint) hzSkipLocked(act hzAction, ap netip.AddrPort, st *endpointState) bool {
 	if !act.skipPublic || !ap.Addr().Unmap().Is4() {
 		return false
+	}
+	if hzAnswered(mono.Now(), de.hz.cmmAt, de.hz.cmmSentAt) {
+		return false // the peer answered our CallMeMaybe: its router is open towards us (horizon_openfirst.go)
 	}
 	// hzRxPing, not lastGotPing: stock leaves lastGotPing zero for endpoints that are in the network
 	// map, so the opener would never answer the probe that just got in (found on staging, 2026-12-13).

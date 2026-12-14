@@ -1478,6 +1478,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// Horizon: the opener has just opened our NAT towards the peer; ask the peer to probe us now.
 		// Or a waiting responder reminds a silent opener that we still want a path (no probes follow it).
 		// Or open-first: an opener went to a cold public endpoint; the peer probes us through it.
+		de.hz.cmmSentAt = now
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() && !hzAct.skipPublic {
 		// Horizon: no routine CallMeMaybe while public probes are held back; it would make the peer probe us
@@ -1487,6 +1488,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
+		de.hz.cmmSentAt = now // Horizon: a CallMeMaybe from the peer soon after this answers it
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	}
 }

@@ -11,11 +11,13 @@
 // what we advertise is no longer what the peer sees. Stock traversal sends both sides' probes at the
 // same moment, so one of the two routers nearly always records the other side's probe first.
 //
-// So, on our own initiative, a cold public IPv4 endpoint first gets an opener (a packet with a TTL
-// that passes our router and dies before the peer's router) and a CallMeMaybe; the peer probes us on
-// the CallMeMaybe, through the record our opener made. Our own full probe follows once the peer's
-// probe has arrived, or after hzOpenLead at the latest. A CallMeMaybe from the peer means its side is
-// open already; that probe goes out at once, as in stock.
+// So a cold public IPv4 endpoint first gets an opener (a packet with a TTL that passes our router and
+// dies before the peer's router) and a CallMeMaybe, which carries our current endpoints. The peer
+// does the same on that CallMeMaybe and answers with its own, which carries its current endpoints
+// (the network map can lag behind: staging, 2026-12-14, a learned port reached the peer 12 s late).
+// A CallMeMaybe that answers ours means the peer's router is open towards us: we probe at once, and
+// our probe passes the peer's router through the record its opener made; the peer probes once ours
+// has arrived. A held probe goes out after hzOpenLead at the latest.
 
 package magicsock
 
@@ -30,9 +32,11 @@ const (
 	// hzWarmFor is how long after we last sent to a public endpoint our router still holds the record
 	// (the usual unreplied UDP record lifetime is 30 s); such an endpoint needs no opener.
 	hzWarmFor = 25 * time.Second
-	// hzOpenLead is the longest our own first probe waits after its opener for the peer to probe us.
-	// A CallMeMaybe crosses HDR in well under this, also between continents.
-	hzOpenLead = 2 * time.Second
+	// hzOpenLead is the longest our own first probe waits after its opener for the peer to answer.
+	// Two CallMeMaybe cross HDR in well under this, also between continents.
+	hzOpenLead = 3 * time.Second
+	// hzAnswerWithin: a CallMeMaybe this soon after we sent ours answers it.
+	hzAnswerWithin = 5 * time.Second
 )
 
 type hzOpenStep uint8
@@ -54,11 +58,12 @@ func (s hzOpenStep) String() string {
 }
 
 // hzOpenFirst decides what happens to an ordinary probe to a public IPv4 endpoint of the peer.
-// cmmAt: last CallMeMaybe from the peer; lastPing: our last probe to the endpoint; openedAt: our last
-// opener to it; rxPing (wall clock, like the field it comes from): the peer's last probe from it.
-func hzOpenFirst(now mono.Time, wall time.Time, cmmAt, lastPing, openedAt mono.Time, rxPing time.Time) hzOpenStep {
+// cmmAt: last CallMeMaybe from the peer; cmmSentAt: our last CallMeMaybe to it; lastPing: our last
+// probe to the endpoint; openedAt: our last opener to it; rxPing (wall clock, like the field it comes
+// from): the peer's last probe from it.
+func hzOpenFirst(now mono.Time, wall time.Time, cmmAt, cmmSentAt, lastPing, openedAt mono.Time, rxPing time.Time) hzOpenStep {
 	switch {
-	case !cmmAt.IsZero() && now.Sub(cmmAt) < hzCMMRecent: // the peer asked: its router is open towards us
+	case hzAnswered(now, cmmAt, cmmSentAt): // the peer answered ours: its router is open towards us
 		return hzPingNow
 	case !rxPing.IsZero() && wall.Sub(rxPing) < hzWarmFor: // the peer reached us from this endpoint
 		return hzPingNow
@@ -73,13 +78,19 @@ func hzOpenFirst(now mono.Time, wall time.Time, cmmAt, lastPing, openedAt mono.T
 	return hzOpenNow
 }
 
+// hzAnswered reports whether the recent CallMeMaybe of the peer (cmmAt) answers ours (cmmSentAt).
+func hzAnswered(now, cmmAt, cmmSentAt mono.Time) bool {
+	return !cmmAt.IsZero() && now.Sub(cmmAt) < hzCMMRecent && !cmmSentAt.IsZero() &&
+		cmmAt.Sub(cmmSentAt) >= 0 && cmmAt.Sub(cmmSentAt) < hzAnswerWithin
+}
+
 // hzOpenFirstLocked applies hzOpenFirst to an ordinary probe to ap: it sends the opener when one is
 // due and reports whether the probe is held back, and whether an opener went out. de.mu must be held.
 func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endpointState) (hold, opened bool) {
 	if hzPunchDisabled() || !hzOpenerSupported || !hzPublicV4(ap) {
 		return false, false
 	}
-	switch hzOpenFirst(now, time.Now(), de.hz.cmmAt, st.lastPing, st.hzOpenedAt, st.hzRxPing) {
+	switch hzOpenFirst(now, time.Now(), de.hz.cmmAt, de.hz.cmmSentAt, st.lastPing, st.hzOpenedAt, st.hzRxPing) {
 	case hzPingNow:
 		return false, false
 	case hzHold:
