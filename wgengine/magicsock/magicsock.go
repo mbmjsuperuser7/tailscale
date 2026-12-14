@@ -329,6 +329,9 @@ type Conn struct {
 	// hzReflect holds the ports peers see us on (Horizon, horizon_reflect.go).
 	hzReflect hzReflected
 
+	// hzEpGen counts changes of our advertised endpoints (Horizon, horizon_openfirst.go).
+	hzEpGen atomic.Uint64
+
 	// peerMap tracks the networkmap Node entity for each peer
 	// by node key, node ID, and discovery key.
 	peerMap peerMap
@@ -948,6 +951,7 @@ func (c *Conn) updateEndpoints(why string) {
 	if c.setEndpoints(endpoints) {
 		c.logEndpointChange(endpoints)
 		c.epFunc(endpoints)
+		c.hzEndpointsChanged() // Horizon: handshakes in progress start again with these
 	}
 }
 

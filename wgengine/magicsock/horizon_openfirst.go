@@ -15,9 +15,12 @@
 // dies before the peer's router) and a CallMeMaybe, which carries our current endpoints. The peer
 // does the same on that CallMeMaybe and answers with its own, which carries its current endpoints
 // (the network map can lag behind: staging, 2026-12-14, a learned port reached the peer 12 s late).
-// A CallMeMaybe that answers ours means the peer's router is open towards us: we probe at once, and
-// our probe passes the peer's router through the record its opener made; the peer probes once ours
-// has arrived. A held probe goes out after hzOpenLead at the latest.
+// Our full probe to such an endpoint goes out only once the peer is known to be open towards us: its
+// CallMeMaybe answered ours, or its probe reached us. There is no timer that lets a probe out
+// unanswered: one probe sent too early is enough to give the peer's router the wrong port (staging,
+// 2026-12-14). An answer counts only if our endpoints did not change after our CallMeMaybe; when they
+// change, a handshake in progress starts again with the new ones. Without an answer the handshake is
+// repeated after hzWarmFor; the punch rounds of horizon_punch.go remain the fallback.
 
 package magicsock
 
@@ -28,23 +31,20 @@ import (
 	"tailscale.com/tstime/mono"
 )
 
-const (
-	// hzWarmFor is how long after we last sent to a public endpoint our router still holds the record
-	// (the usual unreplied UDP record lifetime is 30 s); such an endpoint needs no opener.
-	hzWarmFor = 25 * time.Second
-	// hzOpenLead is the longest our own first probe waits after its opener for the peer to answer.
-	// Two CallMeMaybe cross HDR in well under this, also between continents.
-	hzOpenLead = 3 * time.Second
-	// hzAnswerWithin: a CallMeMaybe this soon after we sent ours answers it.
-	hzAnswerWithin = 5 * time.Second
-)
+// hzWarmFor is how long after we last sent to a public endpoint our router still holds the record
+// (the usual unreplied UDP record lifetime is 30 s); such an endpoint needs no opener. It is also how
+// long a handshake waits for its answer before it is repeated.
+const hzWarmFor = 25 * time.Second
+
+// hzAnswerWithin: a CallMeMaybe this soon after we sent ours answers it.
+const hzAnswerWithin = 5 * time.Second
 
 type hzOpenStep uint8
 
 const (
 	hzPingNow hzOpenStep = iota // send the ordinary probe now
-	hzOpenNow                   // send an opener now and hold the probe
-	hzHold                      // an opener is out; hold the probe a little longer
+	hzOpenNow                   // send an opener and a CallMeMaybe now, and hold the probe
+	hzHold                      // an opener is out and not answered yet; hold the probe
 )
 
 func (s hzOpenStep) String() string {
@@ -57,31 +57,34 @@ func (s hzOpenStep) String() string {
 	return "ping"
 }
 
+// hzAnswered reports whether the recent CallMeMaybe of the peer (cmmAt) answers ours (cmmSentAt).
+func hzAnswered(now, cmmAt, cmmSentAt mono.Time) bool {
+	return !cmmAt.IsZero() && now.Sub(cmmAt) < hzCMMRecent && !cmmSentAt.IsZero() &&
+		cmmAt.Sub(cmmSentAt) >= 0 && cmmAt.Sub(cmmSentAt) < hzAnswerWithin
+}
+
 // hzOpenFirst decides what happens to an ordinary probe to a public IPv4 endpoint of the peer.
-// cmmAt: last CallMeMaybe from the peer; cmmSentAt: our last CallMeMaybe to it; lastPing: our last
-// probe to the endpoint; openedAt: our last opener to it; rxPing (wall clock, like the field it comes
-// from): the peer's last probe from it.
-func hzOpenFirst(now mono.Time, wall time.Time, cmmAt, cmmSentAt, lastPing, openedAt mono.Time, rxPing time.Time) hzOpenStep {
+// answered: the peer's CallMeMaybe answers ours and our endpoints are unchanged since; lastPing: our
+// last probe to the endpoint; openedAt: our last opener to it; rxPing (wall clock, like the field it
+// comes from): the peer's last probe from it.
+func hzOpenFirst(now mono.Time, wall time.Time, answered bool, lastPing, openedAt mono.Time, rxPing time.Time) hzOpenStep {
 	switch {
-	case hzAnswered(now, cmmAt, cmmSentAt): // the peer answered ours: its router is open towards us
+	case answered: // the peer answered ours: its router is open towards us
 		return hzPingNow
 	case !rxPing.IsZero() && wall.Sub(rxPing) < hzWarmFor: // the peer reached us from this endpoint
 		return hzPingNow
 	case !lastPing.IsZero() && now.Sub(lastPing) < hzWarmFor: // our router still has the record
 		return hzPingNow
-	case !openedAt.IsZero() && now.Sub(openedAt) < hzWarmFor:
-		if now.Sub(openedAt) >= hzOpenLead {
-			return hzPingNow
-		}
+	case !openedAt.IsZero() && now.Sub(openedAt) < hzWarmFor: // waiting for the answer
 		return hzHold
 	}
 	return hzOpenNow
 }
 
-// hzAnswered reports whether the recent CallMeMaybe of the peer (cmmAt) answers ours (cmmSentAt).
-func hzAnswered(now, cmmAt, cmmSentAt mono.Time) bool {
-	return !cmmAt.IsZero() && now.Sub(cmmAt) < hzCMMRecent && !cmmSentAt.IsZero() &&
-		cmmAt.Sub(cmmSentAt) >= 0 && cmmAt.Sub(cmmSentAt) < hzAnswerWithin
+// hzAnsweredLocked: the peer's CallMeMaybe answers ours, sent with the endpoints we still have.
+// de.mu must be held.
+func (de *endpoint) hzAnsweredLocked(now mono.Time) bool {
+	return hzAnswered(now, de.hz.cmmAt, de.hz.cmmSentAt) && de.hz.cmmGen == de.c.hzEpGen.Load()
 }
 
 // hzOpenFirstLocked applies hzOpenFirst to an ordinary probe to ap: it sends the opener when one is
@@ -90,7 +93,7 @@ func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endp
 	if hzPunchDisabled() || !hzOpenerSupported || !hzPublicV4(ap) {
 		return false, false
 	}
-	switch hzOpenFirst(now, time.Now(), de.hz.cmmAt, de.hz.cmmSentAt, st.lastPing, st.hzOpenedAt, st.hzRxPing) {
+	switch hzOpenFirst(now, time.Now(), de.hzAnsweredLocked(now), st.lastPing, st.hzOpenedAt, st.hzRxPing) {
 	case hzPingNow:
 		return false, false
 	case hzHold:
@@ -104,14 +107,69 @@ func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endp
 		}
 	}
 	st.hzOpenedAt = now
-	if due := now.Add(hzOpenLead); de.hz.openDue.IsZero() || !de.hz.openDue.After(now) || due.Before(de.hz.openDue) {
-		de.hz.openDue = due
+	if retry := now.Add(hzWarmFor); de.hz.openDue.IsZero() || !de.hz.openDue.After(now) || retry.Before(de.hz.openDue) {
+		de.hz.openDue = retry // no answer by then: open and ask again
 	}
 	if _, ok := de.hz.ceil[ap.Addr()]; !ok {
 		de.hzStartTraceLocked() // later openers use the traced hop count
 	}
-	de.c.logf("magicsock: horizon open-first %v: opener to %v with TTL %v; probe in up to %v", de.publicKey.ShortString(), ap, ttls, hzOpenLead)
+	de.c.logf("magicsock: horizon open-first %v: opener to %v with TTL %v; probe once the peer answers", de.publicKey.ShortString(), ap, ttls)
 	return true, true
+}
+
+// hzPeerProbedLocked: the peer's probe from st reached us. A probe we hold for that endpoint goes out
+// at once rather than at our next discovery round. de.mu must be held.
+func (de *endpoint) hzPeerProbedLocked(st *endpointState) {
+	if st.hzOpenedAt.IsZero() {
+		return
+	}
+	now := mono.Now()
+	if now.Sub(st.hzOpenedAt) >= hzWarmFor || (!st.lastPing.IsZero() && st.lastPing.After(st.hzOpenedAt)) {
+		return // not held
+	}
+	de.hz.openDue = now.Add(hzMinTick)
+	de.hzScheduleLocked(now, de.hzIsOpenerLocked())
+}
+
+// hzRestartLocked starts a handshake in progress again after our endpoints changed, so that the peer
+// learns them and opens towards them before any full probe of ours. de.mu must be held.
+func (de *endpoint) hzRestartLocked() {
+	now := mono.Now()
+	if de.hz.cmmSentAt.IsZero() || now.Sub(de.hz.cmmSentAt) >= hzWarmFor {
+		return // no handshake in progress
+	}
+	if de.bestAddr.ap.IsValid() && !de.bestAddr.vni.IsSet() {
+		return // direct already
+	}
+	restart := false
+	for ap, st := range de.endpointState {
+		if hzPublicV4(ap) && !st.hzOpenedAt.IsZero() && (st.lastPing.IsZero() || !st.lastPing.After(st.hzOpenedAt)) {
+			st.hzOpenedAt = 0
+			restart = true
+		}
+	}
+	if !restart {
+		return
+	}
+	de.c.logf("magicsock: horizon open-first %v: our endpoints changed; asking the peer again", de.publicKey.ShortString())
+	de.sendDiscoPingsLocked(now, true)
+}
+
+// hzEndpointsChanged is called after our advertised endpoints changed.
+func (c *Conn) hzEndpointsChanged() {
+	c.hzEpGen.Add(1)
+	if hzPunchDisabled() || !hzOpenerSupported {
+		return
+	}
+	var eps []*endpoint
+	c.mu.Lock()
+	c.peerMap.forEachEndpoint(func(ep *endpoint) { eps = append(eps, ep) })
+	c.mu.Unlock()
+	for _, ep := range eps {
+		ep.mu.Lock()
+		ep.hzRestartLocked()
+		ep.mu.Unlock()
+	}
 }
 
 // hzIsOpenerLocked reports whether our disco key sorts first (the opener of the punch rounds).

@@ -1479,6 +1479,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// Or a waiting responder reminds a silent opener that we still want a path (no probes follow it).
 		// Or open-first: an opener went to a cold public endpoint; the peer probes us through it.
 		de.hz.cmmSentAt = now
+		de.hz.cmmGen = de.c.hzEpGen.Load()
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() && !hzAct.skipPublic {
 		// Horizon: no routine CallMeMaybe while public probes are held back; it would make the peer probe us
@@ -1489,6 +1490,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
 		de.hz.cmmSentAt = now // Horizon: a CallMeMaybe from the peer soon after this answers it
+		de.hz.cmmGen = de.c.hzEpGen.Load()
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	}
 }
@@ -1851,7 +1853,8 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		if !duplicatePing {
 			st.lastGotPingTxID = forRxPingTxID
 		}
-		st.hzRxPing = time.Now() // Horizon
+		st.hzRxPing = time.Now()  // Horizon
+		de.hzPeerProbedLocked(st) // Horizon: a held probe to this endpoint goes out now
 		if st.lastGotPing.IsZero() {
 			// Already-known endpoint from the network map.
 			return duplicatePing
