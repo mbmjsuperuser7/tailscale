@@ -125,8 +125,16 @@ func (p *hzPunch) step(now mono.Time, direct, publicPeer, isOpener bool) (hzActi
 		if now.Sub(p.failingSince) < hzGrace {
 			return hzAction{}, ""
 		}
-		p.phase, p.phaseAt, p.cmmAt = hzQuiet, now, 0
-		return hzAction{skipPublic: true, trace: isOpener}, "no direct path after stock traversal; going quiet"
+		p.phase, p.phaseAt = hzQuiet, now
+		// A routine CallMeMaybe from the stock period is forgotten. But a responder steps only when a message
+		// arrives: a CallMeMaybe received after its own grace period has ended can only be the opener round one
+		// (the opener sends no routine CallMeMaybe after its grace period, and its first contact came first), and
+		// it is often the very message that ends the responder stock period. Dropping it lost round 1 on staging
+		// (2026-12-14: direct after about 90 s instead of about 50 s).
+		if isOpener || p.cmmAt.Sub(p.failingSince) < hzGrace {
+			p.cmmAt = 0
+		}
+		return hzAction{skipPublic: isOpener || now.Sub(p.cmmAt) >= hzCMMRecent, trace: isOpener}, "no direct path after stock traversal; going quiet"
 	case hzQuiet:
 		if now.Sub(p.phaseAt) < hzQuietFor {
 			// A responder answers the deliberate CallMeMaybe of the opener even while its own quiet period is

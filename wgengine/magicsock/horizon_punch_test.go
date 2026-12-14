@@ -81,6 +81,39 @@ func TestHorizonPunchStateMachine(t *testing.T) {
 	}
 }
 
+// 2026-12-14 (staging, free workspace): the responder had received nothing since its first contact, so the
+// CallMeMaybe of opener round 1 was the message that ended its stock period. It must answer that one.
+func TestHorizonResponderAnswersTheRoundThatEndsItsStockPeriod(t *testing.T) {
+	t0 := mono.Now()
+	at := func(d time.Duration) mono.Time { return t0.Add(d) }
+	var r hzPunch
+	if a, _ := r.step(at(0), false, true, false); a.skipPublic {
+		t.Fatalf("first contact is stock: %+v", a)
+	}
+	r.cmmAt = at(46 * time.Second) // opener round 1, 46 s after first contact; no step in between
+	a, note := r.step(at(46*time.Second), false, true, false)
+	if a.skipPublic || a.trace || note == "" || r.phase != hzQuiet {
+		t.Fatalf("responder must probe on the round-1 CallMeMaybe: %+v %q phase %v", a, note, r.phase)
+	}
+	if a, _ := r.step(at(50*time.Second), false, true, false); !a.skipPublic {
+		t.Fatalf("after the CallMeMaybe window the responder holds back again: %+v", a)
+	}
+	// a routine CallMeMaybe from inside the stock period is still forgotten when the quiet period starts
+	var s hzPunch
+	s.step(at(0), false, true, false)
+	s.cmmAt = at(9 * time.Second)
+	if a, _ := s.step(at(10*time.Second), false, true, false); !a.skipPublic {
+		t.Fatalf("routine CallMeMaybe must not be answered in quiet: %+v", a)
+	}
+	// the opener never keeps a CallMeMaybe across its quiet period
+	var o hzPunch
+	o.step(at(0), false, true, true)
+	o.cmmAt = at(20 * time.Second)
+	if a, _ := o.step(at(20*time.Second), false, true, true); !a.skipPublic || !a.trace {
+		t.Fatalf("opener quiet: %+v", a)
+	}
+}
+
 func TestHorizonOpenerTTLs(t *testing.T) {
 	a := netip.MustParseAddr("198.18.10.2")
 	for _, tc := range []struct {
