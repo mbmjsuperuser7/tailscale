@@ -472,6 +472,9 @@ type endpointState struct {
 	// hzRxPing is the last time the peer probed us from this endpoint, network map or not (Horizon).
 	hzRxPing time.Time
 
+	// hzOpenedAt is when we last sent an opener to this endpoint (Horizon, horizon_openfirst.go).
+	hzOpenedAt mono.Time
+
 	// callMeMaybeTime, if non-zero, is the time this endpoint
 	// was advertised last via a call-me-maybe disco message.
 	callMeMaybeTime time.Time
@@ -1438,6 +1441,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		de.hzSendOpenersLocked()
 	}
 	var sentAny bool
+	var hzOpened bool // Horizon: an opener went out ahead of a held probe
 	for ep, st := range de.endpointState {
 		if st.shouldDeleteLocked() {
 			de.deleteEndpointLocked("sendPingsLocked", ep)
@@ -1447,6 +1451,10 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 			continue
 		}
 		if de.hzSkipLocked(hzAct, ep, st) {
+			continue
+		}
+		if hold, opened := de.hzOpenFirstLocked(now, ep, st); hold {
+			hzOpened = hzOpened || opened
 			continue
 		}
 		if !st.lastPing.IsZero() && now.Sub(st.lastPing) < discoPingInterval {
@@ -1462,10 +1470,14 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 
 		de.startDiscoPingLocked(epAddr{ap: ep}, now, pingDiscovery, 0, nil)
 	}
+	if hzOpened {
+		de.hzScheduleLocked(now, de.hzIsOpenerLocked()) // Horizon: our held probe follows on our own clock
+	}
 	derpAddr := de.derpAddr
-	if buildfeatures.HasNATTraversal && (hzAct.opener || hzAct.interest) && derpAddr.IsValid() {
+	if buildfeatures.HasNATTraversal && (hzAct.opener || hzAct.interest || hzOpened) && derpAddr.IsValid() {
 		// Horizon: the opener has just opened our NAT towards the peer; ask the peer to probe us now.
 		// Or a waiting responder reminds a silent opener that we still want a path (no probes follow it).
+		// Or open-first: an opener went to a cold public endpoint; the peer probes us through it.
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	} else if buildfeatures.HasNATTraversal && sentAny && sendCallMeMaybe && derpAddr.IsValid() && !hzAct.skipPublic {
 		// Horizon: no routine CallMeMaybe while public probes are held back; it would make the peer probe us

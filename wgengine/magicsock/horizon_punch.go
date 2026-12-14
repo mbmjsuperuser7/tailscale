@@ -103,6 +103,7 @@ type hzPunch struct {
 	timer        *time.Timer // the opener's own clock; nil when not running
 	timerGen     uint64      // which scheduling the running clock belongs to
 	tick         bool        // the current step comes from that clock, not from traffic or a message
+	openDue      mono.Time   // open-first: a held probe is due then (horizon_openfirst.go)
 }
 
 // hzAction tells sendDiscoPingsLocked what to do in this discovery round.
@@ -264,6 +265,13 @@ func (de *endpoint) hzActionLocked(now mono.Time) hzAction {
 // hzScheduleLocked sets or stops the opener's own clock. de.mu must be held.
 func (de *endpoint) hzScheduleLocked(now mono.Time, isOpener bool) {
 	at, ok := de.hz.next(now, isOpener)
+	if d := de.hz.openDue; !d.IsZero() {
+		if !d.After(now) {
+			de.hz.openDue = 0 // due now: this very step sends the held probe
+		} else if !ok || d.Before(at) {
+			at, ok = d, true
+		}
+	}
 	if de.hz.timer != nil {
 		de.hz.timer.Stop()
 		de.hz.timer = nil
