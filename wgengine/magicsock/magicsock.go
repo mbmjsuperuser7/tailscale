@@ -326,6 +326,9 @@ type Conn struct {
 	// for a period of time before withdrawing them.
 	endpointTracker endpointTracker
 
+	// hzReflect holds the ports peers see us on (Horizon, horizon_reflect.go).
+	hzReflect hzReflected
+
 	// peerMap tracks the networkmap Node entity for each peer
 	// by node key, node ID, and discovery key.
 	peerMap peerMap
@@ -1350,6 +1353,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 				addAddr(netip.AddrPortFrom(v4Addrs[0].Addr(), uint16(port)), tailcfg.EndpointSTUN4LocalPort)
 			}
 		}
+
+		// Horizon: the port our router really uses towards peers, when STUN saw another one.
+		for _, ap := range c.hzReflectedEndpoints(v4Addrs) {
+			addAddr(ap, tailcfg.EndpointSTUN)
+		}
 	}
 
 	// Temporarily (2024-07-08) during investigations, allow setting
@@ -2322,6 +2330,9 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			}
 			return true
 		})
+		if knownTxID {
+			c.hzNotePongLocked(dm, src) // Horizon: learn the port our router really uses
+		}
 		if buildfeatures.HasNATTraversal && !knownTxID && src.vni.IsSet() {
 			// If it's an unknown TxID, and it's Geneve-encapsulated, then
 			// make [relayManager] aware. It might be in the middle of probing
