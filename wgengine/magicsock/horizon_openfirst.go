@@ -112,6 +112,10 @@ func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endp
 		de.hzRetryLocked(now) // the answer lets our probe out once our endpoints are confirmed
 		return true, false
 	}
+	if step == hzOpenNow && de.c.hzPendingNow(now) {
+		de.hzRetryLocked(now) // our CallMeMaybe must carry the port a peer just reported (staging, 2026-12-14)
+		return true, false
+	}
 	switch step {
 	case hzPingNow:
 		return false, false
@@ -136,9 +140,22 @@ func (de *endpoint) hzOpenFirstLocked(now mono.Time, ap netip.AddrPort, st *endp
 	return true, true
 }
 
+// hzPendingFor bounds the wait for a learned port to reach our endpoints (an endpoint update that fails
+// must not hold handshakes back for good).
+const hzPendingFor = 3 * time.Second
+
+// hzPendingNow reports whether a port a peer reported is still on its way into our endpoints.
+func (c *Conn) hzPendingNow(now mono.Time) bool {
+	at := mono.Time(c.hzPendingAt.Load())
+	return at != 0 && now.Sub(at) < hzPendingFor
+}
+
 // hzSettled reports whether our endpoints are confirmed: a peer reported the address it sees since they last
 // changed, or hzSettle has passed.
 func (c *Conn) hzSettled(now mono.Time) bool {
+	if c.hzPendingNow(now) {
+		return false // a learned port is on its way into our endpoints
+	}
 	set := mono.Time(c.hzEpSetAt.Load())
 	if set == 0 {
 		return true // no change recorded yet
@@ -194,7 +211,11 @@ func (de *endpoint) hzRestartLocked() {
 
 // hzEndpointsChanged is called after our advertised endpoints changed.
 func (c *Conn) hzEndpointsChanged() {
+	pending := c.hzPendingAt.Swap(0) != 0
 	c.hzEpSetAt.Store(int64(mono.Now()))
+	if pending {
+		c.hzReflectedAt.Store(int64(mono.Now())) // these endpoints carry the port a peer reported: confirmed
+	}
 	c.hzEpGen.Add(1)
 	if hzPunchDisabled() || !hzOpenerSupported {
 		return

@@ -336,6 +336,8 @@ type Conn struct {
 	// reported the address it sees (Horizon, horizon_openfirst.go).
 	hzEpSetAt     atomic.Int64
 	hzReflectedAt atomic.Int64
+	// hzPendingAt (mono.Time): a peer reported a port that our advertised endpoints do not carry yet (Horizon).
+	hzPendingAt atomic.Int64
 
 	// peerMap tracks the networkmap Node entity for each peer
 	// by node key, node ID, and discovery key.

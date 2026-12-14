@@ -95,3 +95,28 @@ func TestHorizonSettled(t *testing.T) {
 		t.Fatalf("must not wait longer than %v", hzSettle)
 	}
 }
+
+// While a port a peer reported is not yet in our endpoints, nothing counts as settled; the endpoint change
+// that adds it settles at once (staging, 2026-12-14: a CallMeMaybe sent in that moment carried the old port).
+func TestHorizonPendingPort(t *testing.T) {
+	c := newConn(t.Logf)
+	now := mono.Now()
+	c.hzPendingAt.Store(int64(now))
+	if c.hzSettled(now) {
+		t.Fatal("settled while a learned port is pending")
+	}
+	c.hzEndpointsChanged()
+	if c.hzPendingNow(mono.Now()) || !c.hzSettled(mono.Now()) {
+		t.Fatal("the endpoint change that adds the learned port must settle at once")
+	}
+}
+
+// A learned port that never reaches our endpoints (a failed update) holds handshakes back for hzPendingFor only.
+func TestHorizonPendingExpires(t *testing.T) {
+	c := newConn(t.Logf)
+	now := mono.Now()
+	c.hzPendingAt.Store(int64(now.Add(-hzPendingFor)))
+	if c.hzPendingNow(now) {
+		t.Fatalf("still pending after %v", hzPendingFor)
+	}
+}

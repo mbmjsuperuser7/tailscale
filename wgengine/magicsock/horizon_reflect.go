@@ -116,6 +116,7 @@ func (c *Conn) hzNotePongLocked(m *disco.Pong, src epAddr) {
 		return
 	}
 	c.logf("magicsock: horizon: a peer sees us at %v, a port STUN does not report; advertising it", ap)
+	c.hzPendingAt.Store(int64(mono.Now())) // no CallMeMaybe until our endpoints carry this port (horizon_openfirst.go)
 	go c.ReSTUN("horizon-reflected-port")
 }
 
